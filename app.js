@@ -264,7 +264,7 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
   loadMoney = () => import(MONEY_MODULE_URL), loadGrades = () => import(GRADES_MODULE_URL),
   loadReport = () => import(REPORT_MODULE_URL) } = {}) {
   const state = { children: {}, feed: resource(), calendar: resource(), schoolDays: null,
-    money: null, moneyLoading: false, today: bangkokDate(now()), loading: false, loadedAt: {} };
+    money: null, moneyLoading: false, slips: newSlipList(), today: bangkokDate(now()), loading: false, loadedAt: {} };
   let version = 0, moneyPending, schoolDaysPending, schoolDaysThrough = '';
   const revisions = new WeakMap();
   const termRequests = new WeakMap();
@@ -276,6 +276,7 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
     version++;
     state.children = {}; state.feed = resource(); state.calendar = resource();
     state.money = null; state.moneyLoading = false;
+    state.slips = newSlipList();
     state.schoolDays = null; schoolDaysPending = undefined; schoolDaysThrough = '';
     state.loading = false; state.loadedAt = {};
   }
@@ -355,6 +356,7 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
     })() : Promise.resolve(state.schoolDays);
     if (attendance || timetable) schoolDaysPending = schoolDays;
     const jobs = [money, schoolDays];
+    if (quiet && (section === 'money' || (finance && state.slips.started))) jobs.push(loadPaymentSlips({ quiet: true }));
     if (page === 'all' || page === 'home') jobs.push(fetchRows(state.feed, 'parent_feed', { p_days: 14 }));
     if (page === 'all' || page === 'calendar') jobs.push(fetchRows(state.calendar, 'public_calendar', { p_from: shiftDate(state.today, -7), p_to: shiftDate(state.today, 120) }));
     for (const child of children) {
@@ -503,6 +505,31 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
       }
     }
   }
+  async function loadPaymentSlips({ force = false, quiet = false } = {}) {
+    const list = state.slips;
+    if (!force && (list.pending || (list.started && !quiet))) return list.pending;
+    const revision = ++list.revision;
+    const current = () => state.slips === list && list.revision === revision;
+    list.started = true;
+    if (!quiet) { list.loading = true; list.error = ''; }
+    list.pending = Promise.resolve().then(async () => {
+      try {
+        const { data, error } = await sb.rpc('my_payment_slips');
+        if (current()) {
+          if (error || !Array.isArray(data)) throw error || Error('Invalid payment slips');
+          list.rows = data;
+          list.error = '';
+        }
+      } catch {
+        if (current() && (!quiet || !list.loaded)) list.error = 'โหลดสลิปที่ส่งแล้วไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองใหม่';
+      } finally {
+        if (current()) { list.loading = false; list.pending = null; list.loaded = !list.error; changed(); }
+      }
+    });
+    if (!quiet) changed();
+    return list.pending;
+  }
+
   async function loadFeeNotices(studentId, { force = false, quiet = false } = {}) {
     const target = state.children[studentId]?.feeNotices;
     if (!target || target.pending || (!target.loading && !quiet && !force)) return;
@@ -814,7 +841,7 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
       }
     }
   }
-  return { state, load, reset, loadLeaves, loadProfile, loadTimetable, loadTransport, loadFeeNotices, loadSubjectAttendance, loadGrades: loadGradeTerms,
+  return { state, load, reset, loadLeaves, loadProfile, loadTimetable, loadTransport, loadFeeNotices, loadPaymentSlips, loadSubjectAttendance, loadGrades: loadGradeTerms,
     loadGradeSummary, selectGradeTerm, loadDevelopment };
 }
 
@@ -1527,7 +1554,7 @@ function invoiceSummary({ year, grade_level: grade }, { term, published_at: publ
   return { ...header, ...table, rows, outstanding };
 }
 
-function invoiceMarkup({ year, term, grade, publishedAt, error, outstanding, rows, full, paid }) {
+function invoiceMarkup({ year, term, grade, publishedAt, error, outstanding, rows, full, paid }, action = '') {
   const scope = [`ภาคเรียนที่ ${term}/${year}`, grade].filter(Boolean).join(' · ');
   const date = typeof publishedAt === 'string' && Number.isFinite(Date.parse(publishedAt))
     ? `<p class="helper">ประกาศเมื่อ <time datetime="${escapeHtml(publishedAt)}">${escapeHtml(thaiDate(publishedAt))}</time></p>` : '';
@@ -1555,17 +1582,198 @@ function invoiceMarkup({ year, term, grade, publishedAt, error, outstanding, row
       <div><dt>จ่ายแล้ว</dt><dd>${invoiceAmount(paid)} บาท</dd></div>
       <div><dt>คงเหลือ</dt><dd>${invoiceAmount(outstanding)} บาท</dd></div>
     </dl>
-    <p class="helper">ยอดเป็นปัจจุบัน · ชำระที่ฝ่ายการเงินของโรงเรียน</p>
+    <p class="helper">ยอดเป็นปัจจุบัน${action ? '' : ' · ชำระที่ฝ่ายการเงินของโรงเรียน'}</p>${action}
   </section>`;
 }
 
-export function feeNoticesMarkup(entry) {
-  if (entry?.result?.length && !entry.loading && !entry.error) return entry.result.map(invoiceMarkup).join('');
+const openSlipButton = primary => `<button id="open-payment-slip" class="button ${primary ? 'primary' : 'secondary'} full payment-slip-entry" type="button">${icon('receipt')}${primary ? 'แจ้งโอนเงิน / ส่งสลิป' : 'ส่งสลิปค่าธรรมเนียม'}</button>`;
+export function feeNoticesMarkup(entry, offerSlip = false) {
+  if (entry?.result?.length && !entry.loading && !entry.error) {
+    const index = offerSlip ? entry.result.findIndex(notice => !notice.error && notice.outstanding > 0) : -1;
+    return entry.result.map((notice, i) => invoiceMarkup(notice, i === index ? openSlipButton(true) : '')).join('') +
+      (offerSlip && index === -1 ? openSlipButton(false) : '');
+  }
   const loading = !entry || entry.loading;
   const content = loading ? `<p class="muted" role="status">${busyIcon()}กำลังโหลดใบแจ้งค่าธรรมเนียม…</p>`
     : entry.error ? `<p class="field-error" role="alert">${escapeHtml(entry.error)}</p><button id="retry-fee-notices" class="button quiet" type="button">ลองใหม่</button>`
       : '<p class="muted">ยังไม่มีใบแจ้งค่าธรรมเนียมที่โรงเรียนประกาศ</p>';
-  return `<section class="data-card fee-notice"><h2>${feeNoticeTitle}</h2>${content}</section>`;
+  return `<section class="data-card fee-notice"><h2>${feeNoticeTitle}</h2>${content}${offerSlip && !loading ? openSlipButton(false) : ''}</section>`;
+}
+
+const slipBucket = 'payment-slips';
+const slipImageError = 'อ่านรูปสลิปไม่ได้ กรุณาเลือกรูปใหม่';
+const slipLoadImageError = 'เปิดรูปสลิปไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองใหม่';
+const newSlipList = () => ({ rows: [], started: false, loading: false, loaded: false, pending: null, error: '', revision: 0 });
+const slipStatuses = new Map([['รอตรวจ', 'pending'], ['ยืนยันแล้ว', 'approved'], ['ไม่ผ่าน', 'rejected'], ['ยกเลิก', 'cancelled']]);
+
+export function slipStatusMarkup(status) {
+  const tone = slipStatuses.get(status) || 'pending';
+  return `<span class="slip-status slip-${tone}">${escapeHtml(status || 'ไม่ทราบสถานะ')}</span>`;
+}
+
+export function slipAmount(value) {
+  const text = String(value ?? '').trim().replace(/[๐-๙]/g, digit => String('๐๑๒๓๔๕๖๗๘๙'.indexOf(digit)));
+  const amount = Number(text);
+  return /^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/.test(text) && Number.isFinite(amount) && amount > 0 ? amount : null;
+}
+
+function localTransferMinute(date) {
+  const pad = part => String(part).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function validatePaymentSlip({ studentIds, amount, transferredAt, file, note }, now = new Date()) {
+  const errors = {};
+  if (!studentIds.length) errors.students = 'เลือกนักเรียนอย่างน้อย 1 คน';
+  if (!file) errors.image = 'เลือกรูปสลิป';
+  if (slipAmount(amount) === null) errors.amount = 'กรอกยอดที่โอนมากกว่า 0 บาท ทศนิยมไม่เกิน 2 ตำแหน่ง';
+  const date = new Date(transferredAt);
+  if (!Number.isFinite(date.getTime()) || localTransferMinute(date) !== transferredAt) errors.time = 'กรอกวันและเวลาที่โอน';
+  else if (date > now) errors.time = 'วันเวลาที่โอนต้องไม่อยู่ในอนาคต';
+  if (Array.from(note).length > 300) errors.note = 'กรอกหมายเหตุไม่เกิน 300 ตัวอักษร';
+  return errors;
+}
+
+function publishedFeeDue(entry) {
+  const notices = entry?.result?.filter(notice => !notice.error && Number.isFinite(notice.outstanding));
+  if (!notices?.length) return null;
+  return notices.reduce((satang, notice) => satang + Math.round(Math.max(0, notice.outstanding) * 100), 0) / 100;
+}
+
+export function paymentSlipExcess(amount, balances) {
+  const parsed = slipAmount(amount);
+  const known = balances.filter(balance => Number.isFinite(balance));
+  if (parsed === null || !known.length) return 0;
+  const due = known.reduce((sum, balance) => sum + Math.round(balance * 100), 0);
+  return Math.max(0, Math.round(parsed * 100) - due) / 100;
+}
+
+export function slipImageDimensions(width, height) {
+  const scale = Math.min(1, 1600 / Math.max(width, height));
+  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+}
+
+export async function resizeSlipImage(file, preview, win = window, doc = document) {
+  let bitmap;
+  try { bitmap = await win.createImageBitmap?.(file, { imageOrientation: 'from-image' }); }
+  catch { /* Some mobile formats can be decoded only by the image element. */ }
+  try {
+    const width = bitmap?.width ?? preview.naturalWidth, height = bitmap?.height ?? preview.naturalHeight;
+    if (!width || !height) throw Error(slipImageError);
+    const canvas = doc.createElement('canvas');
+    Object.assign(canvas, slipImageDimensions(width, height));
+    const context = canvas.getContext('2d', { alpha: false });
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(bitmap || preview, 0, 0, canvas.width, canvas.height);
+    const jpeg = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.8));
+    if (!jpeg || jpeg.type !== 'image/jpeg' || jpeg.size > 3 * 1024 * 1024) throw Error(slipImageError);
+    return jpeg;
+  } finally { bitmap?.close(); }
+}
+
+export async function slipImageSha256(blob, crypto = globalThis.crypto) {
+  const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function submitPaymentSlip(sb, draft, fields, { resize, crypto = globalThis.crypto, progress = () => {}, current = () => true }) {
+  if (!draft.uploaded) {
+    progress('กำลังย่อรูป…');
+    const blob = await resize();
+    const sha256 = await slipImageSha256(blob, crypto);
+    if (!current()) return;
+    const path = `${draft.owner}/${crypto.randomUUID()}.jpg`;
+    progress('กำลังอัปโหลด…');
+    const { error } = await sb.storage.from(slipBucket).upload(path, blob, { contentType: 'image/jpeg', upsert: false, cacheControl: '0' });
+    if (error) throw error;
+    if (!current()) return;
+    draft.uploaded = { path, sha256 };
+  }
+  progress('กำลังบันทึก…');
+  const { data, error } = await sb.rpc('submit_payment_slip', {
+    p_image_path: draft.uploaded.path, p_image_sha256: draft.uploaded.sha256,
+    p_amount: slipAmount(fields.amount), p_transferred_at: new Date(fields.transferredAt).toISOString(),
+    p_student_ids: fields.studentIds, p_note: fields.note.trim() || null,
+  });
+  if (error) throw error;
+  if (!data) throw Error('บันทึกสลิปไม่สำเร็จ กรุณาลองอีกครั้ง');
+  return data;
+}
+
+function slipDate(value) {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat('th-TH', {
+    dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Bangkok',
+  }).format(date) : '';
+}
+
+export function paymentSlipsMarkup(list, studentId, cancelling = '', errors = new Map()) {
+  const rows = list.rows.filter(row => row.student_ids?.includes(studentId))
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  if (!rows.length && !list.error && !list.loading) return '';
+  const error = list.error ? `<p class="field-error" role="alert">${escapeHtml(list.error)}</p><button id="retry-payment-slips" type="button" class="button quiet">ลองใหม่</button>` : '';
+  return `<section class="data-card payment-slips"><h2 id="payment-slips-heading" tabindex="-1">สลิปที่ส่งแล้ว</h2>${error}
+    ${list.loading && !rows.length ? `<p class="data-status" role="status">${busyIcon()}กำลังโหลดสลิป…</p>` : ''}
+    ${rows.length ? `<ul class="slip-list">${rows.map(row => {
+      const id = escapeHtml(row.id);
+      return `<li class="slip-row">
+        <div class="slip-row-head"><strong class="${row.status === 'ยกเลิก' ? 'slip-cancelled' : ''}">${invoiceAmount(Number(row.amount))} บาท</strong>${slipStatusMarkup(row.status)}</div>
+        <time datetime="${escapeHtml(row.transferred_at)}">${escapeHtml(slipDate(row.transferred_at))}</time>
+        ${row.status === 'ยืนยันแล้ว' && Number(row.receipted_amount) > 0 ? `<p class="slip-issued">ออกใบเสร็จแล้ว ${invoiceAmount(Number(row.receipted_amount))} บาท</p>` : ''}
+        ${row.status === 'ไม่ผ่าน' && row.reject_reason ? `<p class="slip-reason">${escapeHtml(row.reject_reason)}</p>` : ''}
+        ${row.mine === true ? `<div class="slip-row-actions">
+          ${row.image_path ? `<button id="view-slip-${id}" class="button quiet" type="button" data-view-slip="${id}">ดูรูปสลิป</button>` : ''}
+          ${row.status === 'รอตรวจ' ? `<button id="cancel-slip-${id}" class="button quiet slip-cancel-action" type="button" data-cancel-slip="${id}"${cancelling ? ' disabled' : ''}>${cancelling === row.id ? busyIcon() + 'กำลังยกเลิก…' : 'ยกเลิก'}</button>` : ''}
+          ${row.status === 'ไม่ผ่าน' ? `<button id="resend-slip-${id}" class="button secondary" type="button" data-resend-slip="${id}">ส่งสลิปใหม่</button>` : ''}
+        </div>` : `<p class="helper">ส่งโดย ${escapeHtml(row.uploader_name || 'ผู้ปกครอง')}</p>`}
+        <p id="slip-error-${id}" class="field-error" tabindex="-1" role="alert">${escapeHtml(errors.get(row.id))}</p>
+      </li>`;
+    }).join('')}</ul>` : ''}
+  </section>`;
+}
+
+function slipFormMarkup(children, studentId) {
+  const time = localTransferMinute(new Date());
+  return `<form id="payment-slip-form" novalidate>
+    <section class="slip-bank" aria-labelledby="slip-bank-heading">
+      <h3 id="slip-bank-heading">บัญชีโรงเรียน</h3><div id="slip-bank-content"><p class="muted" role="status">${busyIcon()}กำลังโหลดเลขบัญชี…</p></div>
+      <p id="slip-copy-status" class="helper" role="status"></p>
+    </section>
+    <fieldset class="slip-field slip-students">
+      <legend>นักเรียน</legend>
+      ${children.map(child => `<label class="slip-student">
+        <input type="checkbox" name="students" value="${escapeHtml(child.student_id)}" aria-describedby="slip-students-error"${String(child.student_id) === studentId ? ' checked' : ''}>
+        <span>${escapeHtml(child.name)} <span class="muted">${escapeHtml(classLabel(child))}</span><small data-slip-balance></small></span>
+      </label>`).join('')}
+      <p id="slip-students-error" class="field-error" role="alert"></p>
+    </fieldset>
+    <div class="slip-field">
+      <label for="slip-image">รูปสลิป</label>
+      <input id="slip-image" name="image" type="file" accept="image/*" aria-describedby="slip-image-error" required>
+      <p id="slip-image-error" class="field-error" role="alert"></p>
+      <img id="slip-preview" alt="ตัวอย่างรูปสลิปที่เลือก" hidden>
+    </div>
+    <div class="slip-field">
+      <label for="slip-amount">ยอดที่โอน (บาท)</label>
+      <input id="slip-amount" name="amount" type="text" inputmode="decimal" aria-describedby="slip-amount-error slip-excess" required>
+      <p id="slip-amount-error" class="field-error" role="alert"></p>
+      <p id="slip-excess" class="slip-excess" role="status" hidden></p>
+    </div>
+    <div class="slip-field">
+      <label for="slip-time">วันเวลาที่โอน</label>
+      <input id="slip-time" name="time" type="datetime-local" value="${time}" max="${time}" aria-describedby="slip-time-error" required>
+      <p id="slip-time-error" class="field-error" role="alert"></p>
+    </div>
+    <div class="slip-field">
+      <label for="slip-note">หมายเหตุ <span class="muted">(ไม่บังคับ)</span></label>
+      <textarea id="slip-note" name="note" rows="2" maxlength="300" aria-describedby="slip-note-error"></textarea>
+      <p id="slip-note-error" class="field-error" role="alert"></p>
+    </div>
+    <p id="slip-submit-error" class="field-error" tabindex="-1" role="alert"></p>
+    <button id="submit-payment-slip" class="button primary full" type="submit">ส่งสลิป</button>
+    <p id="slip-progress" class="visually-hidden" role="status"></p>
+  </form>`;
 }
 
 function feeNoticesTileWarning(entry) {
@@ -1757,6 +1965,7 @@ function notificationDate(value, now = new Date()) {
 const notificationIcons = new Map([
   ['ขาดเรียน', 'alert'], ['มาสาย', 'clock'], ['ผลใบลา', 'check'],
   ['ใบแจ้งค่าธรรมเนียม', 'receipt'], ['ยกเลิกใบแจ้ง', 'close'], ['ประกาศผล', 'book'], ['เกินเกณฑ์มส', 'alert'],
+  ['ผลสลิป', 'receipt'],
 ]);
 
 export function unreadLabel(count) { return `แจ้งเตือน ยังไม่อ่าน ${count} รายการ`; }
@@ -2107,7 +2316,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     if (!section) return Promise.all([reads.loadProfile(id), reads.loadGradeSummary(id),
       reads.loadSubjectAttendance(id, { summary: true }), reads.loadDevelopment(id, { summary: true }), reads.loadTimetable(id),
       reads.loadTransport(id), reads.loadFeeNotices(id)]);
-    if (section === 'money') return reads.loadFeeNotices(id);
+    if (section === 'money') return Promise.all([reads.loadFeeNotices(id), reads.loadPaymentSlips()]);
     if (section === 'timetable') return reads.loadTimetable(id);
     if (section === 'transport') return reads.loadTransport(id);
     if (section === 'attendance') return reads.loadSubjectAttendance(id);
@@ -2131,6 +2340,16 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     retryTimetable(id) { if (ownsChild(id)) return reads.loadTimetable(id, { force: true }); },
     retryTransport(id) { if (ownsChild(id)) return reads.loadTransport(id, { force: true }); },
     retryFeeNotices(id) { if (ownsChild(id)) return reads.loadFeeNotices(id, { force: true }); },
+    loadSlipBalances(id) {
+      if (ownsChild(id)) return Promise.all(state.children.filter(child => String(child.student_id) !== id)
+        .map(child => reads.loadFeeNotices(child.student_id)));
+    },
+    retryPaymentSlips(id) { if (ownsChild(id)) return reads.loadPaymentSlips({ force: true }); },
+    slipToast(message) {
+      clearResumeNotice(); state.success = ''; state.resumeNotice = message;
+      noticeTimer = setTimer(() => { state.resumeNotice = ''; notify(); }, 5000);
+      noticeTimer?.unref?.(); notify();
+    },
     selectAttendanceTerm(id, key) { if (ownsChild(id)) return reads.loadSubjectAttendance(id, { key }); },
     retrySubjectAttendance(id) { if (ownsChild(id)) return reads.loadSubjectAttendance(id, { force: true }); },
     loadGrades(id, options) { if (ownsChild(id)) return reads.loadGrades(id, options); },
@@ -2291,6 +2510,8 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
   let timetableDay = null;
   const hubScroll = new Map();
   let closeDialog = null;
+  let slipOverlay = null, slipList = null, cancellingSlip = '';
+  const slipRowErrors = new Map();
   const notificationStatus = doc.getElementById('notification-status');
   let dismissed = false, pushDismissed = false;
   try {
@@ -2346,6 +2567,247 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       dialog.showModal();
     });
   }
+  function openSlipOverlay(title) {
+    if (slipOverlay || closeDialog) return null;
+    const dialog = doc.createElement('dialog');
+    dialog.className = 'slip-dialog';
+    dialog.setAttribute('aria-labelledby', 'slip-dialog-title');
+    dialog.innerHTML = `<header class="slip-dialog-heading"><h2 id="slip-dialog-title">${escapeHtml(title)}</h2>
+      <button id="close-slip-dialog" class="button quiet" type="button" aria-label="ปิด" autofocus>${icon('close')}</button></header><div class="slip-dialog-content"></div>`;
+    const overlay = slipOverlay = { dialog, view: previousView, list: state.read.slips, owner: state.session.user.id,
+      focusId: doc.activeElement?.id, body: dialog.querySelector('.slip-dialog-content'), url: '', busy: false, dirty: false };
+    const close = () => { void requestSlipClose(overlay); };
+    dialog.querySelector('#close-slip-dialog').addEventListener('click', close);
+    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
+    doc.body.append(dialog);
+    dialog.showModal();
+    return overlay;
+  }
+  function clearSlipImage(overlay) {
+    if (overlay.url) win.URL.revokeObjectURL(overlay.url);
+    overlay.url = '';
+  }
+  function closeSlipOverlay({ restoreFocus = true } = {}) {
+    if (!slipOverlay) return;
+    const overlay = slipOverlay;
+    slipOverlay = null;
+    overlay.abort?.abort();
+    clearSlipImage(overlay);
+    overlay.dialog.close();
+    overlay.dialog.remove();
+    if (restoreFocus) (doc.getElementById(overlay.focusId) || main.querySelector('h1'))?.focus({ preventScroll: true });
+  }
+  async function requestSlipClose(overlay) {
+    if (overlay !== slipOverlay || overlay.busy || closeDialog) return false;
+    if (overlay.dirty && !await askLeaveConfirmation('ออกจากฟอร์มส่งสลิป?', 'ข้อมูลที่กรอกยังไม่ได้ส่ง ต้องการทิ้งข้อมูลหรือไม่', 'ทิ้งข้อมูล')) return false;
+    if (overlay !== slipOverlay) return false;
+    closeSlipOverlay();
+    return true;
+  }
+  function showSlipForm(studentId) {
+    const overlay = openSlipOverlay('ส่งสลิปค่าธรรมเนียม');
+    if (!overlay) return;
+    overlay.body.innerHTML = slipFormMarkup(state.children, studentId);
+    const form = overlay.body.querySelector('form');
+    const { amount, time, image, note } = form.elements;
+    const draft = { owner: overlay.owner, uploaded: null };
+    const preview = form.querySelector('#slip-preview');
+    const submit = form.querySelector('#submit-payment-slip');
+    const submitError = form.querySelector('#slip-submit-error');
+    const progress = form.querySelector('#slip-progress');
+    const warning = form.querySelector('#slip-excess');
+    const bank = form.querySelector('#slip-bank-content');
+    const copyStatus = form.querySelector('#slip-copy-status');
+    let file = null, imageError = '';
+    const current = () => slipOverlay === overlay && state.read.slips === overlay.list && !state.signoutBusy;
+    const studentIds = () => [...form.querySelectorAll('input[name="students"]:checked')].map(input => input.value);
+    function setFieldError(field, message) {
+      form.querySelector('#slip-' + field + '-error').textContent = message;
+      form.querySelectorAll('[name="' + field + '"]').forEach(input => input.setAttribute('aria-invalid', String(!!message)));
+    }
+    overlay.updateBalances = () => {
+      const due = id => publishedFeeDue(state.read.children[id]?.feeNotices);
+      for (const label of form.querySelectorAll('.slip-student')) {
+        const balance = due(label.querySelector('input').value);
+        const text = balance === null ? '' : `ค้างตามใบแจ้ง ${invoiceAmount(balance)} บาท`;
+        const line = label.querySelector('[data-slip-balance]');
+        if (line.textContent !== text) line.textContent = text;
+      }
+      const excess = paymentSlipExcess(amount.value, studentIds().map(due));
+      const text = excess > 0 ? `ยอดเกินยอดค้างในใบแจ้ง ${invoiceAmount(excess)} บาท — ส่งได้ ฝ่ายการเงินจะตรวจสอบ` : '';
+      warning.hidden = !text;
+      if (warning.textContent !== text) warning.textContent = text;
+    };
+    async function loadBank() {
+      bank.innerHTML = `<p class="muted" role="status">${busyIcon()}กำลังโหลดเลขบัญชี…</p>`;
+      try {
+        const { data, error } = await sb.rpc('school_bank_account');
+        if (!current()) return;
+        if (error) throw error;
+        const digits = String(data?.account_no ?? '').replace(/\D/g, '');
+        if (!digits) {
+          bank.innerHTML = '<p class="muted">ติดต่อฝ่ายการเงินเพื่อขอเลขบัญชี</p>';
+          return;
+        }
+        bank.innerHTML = `<p>${escapeHtml(data.bank_name)}</p><p>${escapeHtml(data.account_name)}</p>
+          <p class="slip-account-number">${digits.match(/.{1,4}/g).join(' ')}</p>
+          <button class="button secondary" type="button">คัดลอกเลขบัญชี</button>`;
+        bank.querySelector('button').addEventListener('click', async () => {
+          try {
+            await win.navigator.clipboard.writeText(digits);
+            copyStatus.textContent = 'คัดลอกแล้ว';
+          } catch { copyStatus.textContent = 'คัดลอกอัตโนมัติไม่ได้ แตะค้างที่เลขบัญชีเพื่อคัดลอก'; }
+        });
+      } catch {
+        if (!current()) return;
+        bank.innerHTML = '<p class="field-error" role="alert">โหลดเลขบัญชีไม่สำเร็จ</p><button class="button quiet" type="button">ลองโหลดเลขบัญชีอีกครั้ง</button>';
+        bank.querySelector('button').addEventListener('click', loadBank);
+      }
+    }
+    time.addEventListener('focus', () => { time.max = localTransferMinute(new Date()); });
+    form.addEventListener('input', event => {
+      overlay.dirty = true;
+      submitError.textContent = '';
+      if (event.target.name !== 'image') setFieldError(event.target.name, '');
+      overlay.updateBalances();
+    });
+    image.addEventListener('change', async () => {
+      overlay.dirty = true;
+      const selectedFile = image.files[0];
+      clearSlipImage(overlay);
+      preview.hidden = true;
+      preview.removeAttribute('src');
+      file = null; draft.uploaded = null; imageError = '';
+      setFieldError('image', '');
+      submit.disabled = !!selectedFile;
+      if (!selectedFile) return;
+      const url = overlay.url = win.URL.createObjectURL(selectedFile);
+      try {
+        if (selectedFile.type && !selectedFile.type.startsWith('image/')) throw Error(slipImageError);
+        preview.src = url;
+        await preview.decode();
+        if (!current() || overlay.url !== url) return;
+        file = selectedFile;
+        preview.hidden = false;
+      } catch {
+        if (!current() || overlay.url !== url) return;
+        clearSlipImage(overlay);
+        preview.removeAttribute('src');
+        setFieldError('image', imageError = slipImageError);
+      }
+      if (current()) submit.disabled = false;
+    });
+    function setBusy(busy) {
+      overlay.busy = busy;
+      overlay.dialog.querySelector('#close-slip-dialog').disabled = busy;
+      form.querySelectorAll('input, textarea, button[type="submit"]').forEach(input => { input.disabled = busy; });
+      if (!busy) { submit.textContent = 'ส่งสลิป'; progress.textContent = ''; }
+    }
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!current() || overlay.busy || submit.disabled) return;
+      const fields = { studentIds: studentIds(), amount: amount.value, transferredAt: time.value, file, note: note.value };
+      const errors = validatePaymentSlip(fields);
+      if (imageError) errors.image = imageError;
+      for (const field of ['students', 'image', 'amount', 'time', 'note']) setFieldError(field, errors[field] || '');
+      if (Object.keys(errors).length) {
+        form.querySelector('[aria-invalid="true"]')?.focus();
+        return;
+      }
+      submitError.textContent = '';
+      setBusy(true);
+      let focusError = submitError;
+      try {
+        await submitPaymentSlip(sb, draft, fields, {
+          current, crypto: win.crypto,
+          resize: () => resizeSlipImage(file, preview, win, doc).catch(() => {
+            imageError = slipImageError;
+            throw Error(slipImageError);
+          }),
+          progress(label) { submit.innerHTML = busyIcon() + label; progress.textContent = label; },
+        });
+        if (!current()) return;
+        closeSlipOverlay();
+        controller.slipToast('ส่งสลิปแล้ว รอฝ่ายการเงินตรวจ');
+        await controller.retryPaymentSlips(studentId);
+      } catch (error) {
+        if (!current()) return;
+        if (imageError) { setFieldError('image', imageError); focusError = image; }
+        else submitError.textContent = error?.message || 'ส่งสลิปไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองใหม่';
+      } finally {
+        if (current()) { setBusy(false); focusError.focus(); }
+      }
+    });
+    overlay.updateBalances();
+    void loadBank();
+    void controller.loadSlipBalances(studentId);
+  }
+  function showSlipImage(row) {
+    const overlay = openSlipOverlay('รูปสลิป');
+    if (!overlay) return;
+    overlay.dialog.classList.add('slip-viewer');
+    const load = async () => {
+      overlay.abort = new win.AbortController();
+      overlay.body.innerHTML = `<p class="data-status" role="status">${busyIcon()}กำลังโหลดรูปสลิป…</p>`;
+      try {
+        const { data, error } = await sb.storage.from(slipBucket).createSignedUrl(row.image_path, 600);
+        if (slipOverlay !== overlay) return;
+        if (error || !data?.signedUrl) throw error || Error(slipLoadImageError);
+        const response = await win.fetch(data.signedUrl, { cache: 'no-store', signal: overlay.abort.signal });
+        if (!response.ok) throw Error(slipLoadImageError);
+        const blob = await response.blob();
+        if (slipOverlay !== overlay) return;
+        const img = doc.createElement('img');
+        img.alt = `สลิปโอนเงิน ${invoiceAmount(Number(row.amount))} บาท`;
+        img.src = overlay.url = win.URL.createObjectURL(blob);
+        await img.decode();
+        if (slipOverlay === overlay) overlay.body.replaceChildren(img);
+      } catch {
+        if (slipOverlay !== overlay) return;
+        clearSlipImage(overlay);
+        overlay.body.innerHTML = `<p class="field-error" role="alert">${slipLoadImageError}</p><button class="button quiet" type="button">ลองใหม่</button>`;
+        overlay.body.querySelector('button').addEventListener('click', load);
+      }
+    };
+    void load();
+  }
+  function bindSlipActions(studentId) {
+    const list = state.read.slips;
+    const ownRow = id => list.rows.find(row => row.id === id && row.mine === true && row.student_ids?.includes(studentId));
+    main.querySelector('#open-payment-slip')?.addEventListener('click', () => showSlipForm(studentId));
+    main.querySelector('#retry-payment-slips')?.addEventListener('click', () => controller.retryPaymentSlips(studentId));
+    for (const button of main.querySelectorAll('[data-view-slip], [data-resend-slip], [data-cancel-slip]')) {
+      button.addEventListener('click', async () => {
+        const { viewSlip, resendSlip, cancelSlip } = button.dataset;
+        const row = ownRow(viewSlip || resendSlip || cancelSlip);
+        if (!row) return;
+        if (viewSlip && row.image_path) { showSlipImage(row); return; }
+        if (resendSlip && row.status === 'ไม่ผ่าน') { showSlipForm(studentId); return; }
+        if (!cancelSlip || row.status !== 'รอตรวจ' || cancellingSlip) return;
+        const view = previousView;
+        const accepted = await askLeaveConfirmation('ยกเลิกสลิป?', 'ฝ่ายการเงินจะหยุดตรวจสลิปใบนี้', 'ยกเลิกสลิป');
+        const current = () => list === state.read.slips && !state.signoutBusy;
+        if (!accepted || !current() || previousView !== view || ownRow(cancelSlip)?.status !== 'รอตรวจ') return;
+        cancellingSlip = cancelSlip; slipRowErrors.delete(cancelSlip); controller.notify();
+        try {
+          const { error } = await sb.rpc('cancel_payment_slip', { p_id: cancelSlip });
+          if (error) throw error;
+          if (current()) list.rows = list.rows.map(item => item.id === cancelSlip ? { ...item, status: 'ยกเลิก' } : item);
+        } catch (error) {
+          if (current()) slipRowErrors.set(cancelSlip, error?.message || 'ยกเลิกสลิปไม่สำเร็จ กรุณาลองใหม่');
+        } finally {
+          if (current()) {
+            cancellingSlip = '';
+            await controller.retryPaymentSlips(studentId);
+            if (current() && previousView === view) {
+              const target = slipRowErrors.has(cancelSlip) ? 'slip-error-' : 'view-slip-';
+              (doc.getElementById(target + cancelSlip) || main.querySelector('#payment-slips-heading'))?.focus({ preventScroll: true });
+            }
+          }
+        }
+      });
+    }
+  }
   function bindPush(invite) {
     for (const [id, action] of [['enable-push', 'enable'], ['disable-push', 'disable']]) {
       main.querySelector('#' + id)?.addEventListener('click', async () => {
@@ -2376,6 +2838,27 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     const view = isChildRoute ? win.location.hash : route;
     const { id, section } = isChildRoute ? childLocation(view) : {};
     const child = route !== 'childMissing' && s.children.find(row => String(row.student_id) === id);
+    if (slipList !== s.read.slips) {
+      slipList = s.read.slips; cancellingSlip = ''; slipRowErrors.clear();
+    }
+    if (slipOverlay && (slipOverlay.list !== s.read.slips || s.signoutBusy)) {
+      closeDialog?.(false);
+      closeSlipOverlay({ restoreFocus: false });
+    }
+    if (slipOverlay && slipOverlay.view !== view) {
+      const overlay = slipOverlay;
+      if (overlay.dirty || overlay.busy) {
+        const destination = win.location.hash;
+        win.history.replaceState(null, '', overlay.view);
+        void requestSlipClose(overlay).then(accepted => {
+          if (!accepted || s.read.slips !== overlay.list) return;
+          win.history.replaceState(null, '', destination);
+          controller.notify();
+        });
+        return;
+      }
+      closeSlipOverlay({ restoreFocus: false });
+    }
     // คืนเส้นทางฟอร์มก่อนถาม รวมถึงกรณีกดปุ่มย้อนกลับของเบราว์เซอร์
     if (previousRoute === 'leave' && previousView !== view && s.session?.user?.id === filterAccountId &&
         s.leaveDraft && (s.leaveDraft.dirty || s.leaveBusy)) {
@@ -2432,7 +2915,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     if (focusRoute && route === 'leave') { s.success = ''; s.resumeNotice = ''; }
     success.classList.toggle('resume-toast', !!s.resumeNotice);
     success.hidden = !(s.resumeNotice || s.success); success.textContent = s.resumeNotice || s.success;
-    main.setAttribute('aria-busy', String(route === 'loading' || s.redeemBusy || s.leaveBusy));
+    main.setAttribute('aria-busy', String(route === 'loading' || s.redeemBusy || s.leaveBusy || !!cancellingSlip));
     if (route === 'login') {
       doc.title = 'CRS MIS (ผู้ปกครอง-นักเรียน) — โรงเรียนเจริญศึกษา';
       main.innerHTML = `<section class="login-screen"><div class="login-hero"><div class="crest"><img src="./icons/icon-192.png" alt="ตราโรงเรียนเจริญศึกษา" width="80" height="80"></div>
@@ -2557,7 +3040,8 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
         } else if (section === 'transport') {
           content = transportMarkup(data?.transport);
         } else if (section === 'money') {
-          content = feeNoticesMarkup(data?.feeNotices) + `<section class="data-card" aria-busy="${!data || data.savings.loading || s.read.moneyLoading}"><h2>เงินออม</h2>${savingsMarkup(data?.savings, s.read.money, expandedSavings, s.read.moneyLoading)}</section>
+          content = feeNoticesMarkup(data?.feeNotices, true) + paymentSlipsMarkup(s.read.slips, id, cancellingSlip, slipRowErrors) +
+            `<section class="data-card" aria-busy="${!data || data.savings.loading || s.read.moneyLoading}"><h2>เงินออม</h2>${savingsMarkup(data?.savings, s.read.money, expandedSavings, s.read.moneyLoading)}</section>
             <section class="data-card" aria-busy="${!data || data.payments.loading}"><h2>ประวัติการชำระ</h2>${paymentsMarkup(data?.payments)}</section>`;
         } else {
           content = profileMarkup(data?.profile);
@@ -2571,6 +3055,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       main.querySelector('#retry-timetable')?.addEventListener('click', () => { void controller.retryTimetable(id); });
       main.querySelector('#retry-transport')?.addEventListener('click', () => { void controller.retryTransport(id); });
       main.querySelector('#retry-fee-notices')?.addEventListener('click', () => { void controller.retryFeeNotices(id); });
+      if (section === 'money') { bindSlipActions(id); slipOverlay?.updateBalances?.(); }
       main.querySelectorAll('[data-timetable-day]').forEach(button => button.addEventListener('click', () => {
         timetableDay = Number(button.dataset.timetableDay); controller.notify();
       }));
@@ -2699,6 +3184,8 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
         (main.querySelector('[data-development-term][aria-pressed="true"]') || main.querySelector('h1'))?.focus({ preventScroll: true });
       } else if (activeId === 'retry-timetable' || activeId === 'retry-transport' || activeId === 'retry-fee-notices') {
         main.querySelector('h1')?.focus({ preventScroll: true });
+      } else if (activeId === 'retry-payment-slips') {
+        (main.querySelector('#payment-slips-heading') || main.querySelector('#open-payment-slip'))?.focus({ preventScroll: true });
       }
     }
   }
@@ -2729,6 +3216,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
   const onPageShow = event => { if (event.persisted) win.location.reload(); };
   const onPageHide = () => {
     closeDialog?.(false);
+    closeSlipOverlay({ restoreFocus: false });
     controller.stop();
     serviceWorker?.removeEventListener?.('message', onPushClick);
     if (notificationStatus) notificationStatus.textContent = '';
@@ -2754,6 +3242,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     serviceWorker?.removeEventListener?.('message', onPushClick);
     if (notificationStatus) notificationStatus.textContent = '';
     closeDialog?.(false);
+    closeSlipOverlay({ restoreFocus: false });
     controller.stop(); win.removeEventListener('hashchange', onHash);
     win.removeEventListener('beforeinstallprompt', onPrompt); win.removeEventListener('appinstalled', onInstalled);
     win.removeEventListener('pageshow', onPageShow); win.removeEventListener('pagehide', onPageHide);
@@ -2801,7 +3290,7 @@ export function registerAppServiceWorker(win = window, doc = document) {
     if (state?.redeemBusy) submitted = true;
     // รอทั้งการส่งรหัสและการเปิด session เริ่มต้น เพื่อไม่ขัดจังหวะ OAuth callback
     if (state?.redeemBusy || state?.loginBusy || state?.signoutBusy || state?.push?.busy || state?.inbox?.busy || state?.leaveBusy || state?.cancelBusyId ||
-        (state?.leaveDraft?.dirty && doc.getElementById('leave-form')) ||
+        (state?.leaveDraft?.dirty && doc.getElementById('leave-form')) || doc.getElementById('payment-slip-form') ||
         doc.getElementById('main')?.getAttribute('aria-busy') === 'true') return;
     const input = doc.getElementById('invite-code');
     if (!submitted && input && (input.value.trim() || doc.activeElement === input)) return;
