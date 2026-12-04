@@ -49,7 +49,7 @@ export function isStudentAccount(children) {
 function studentHubRedirect(children, hash) {
   if (!isStudentAccount(children)) return '';
   if (hash === '#redeem') return childHref(children[0].student_id);
-  if (/^(?:#child\/[^/]+\/(?:money|transport)|#leave\/[^/]+)$/.test(hash)) {
+  if (/^(?:#child\/[^/]+\/transport|#leave\/[^/]+)$/.test(hash)) {
     const { id } = childLocation(hash);
     const child = children.find(item => String(item.student_id) === id) || children[0];
     return childHref(child.student_id);
@@ -337,9 +337,11 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
     const ownVersion = version;
     const notices = [];
     const guardian = !isStudentAccount(children);
+    const savings = page !== 'calendar' && (!section || section === 'money');
+    const guardianFinance = guardian && savings;
     state.today = bangkokDate(now()); state.loading = true;
     if (!quiet) {
-      state.moneyLoading = guardian;
+      state.moneyLoading = savings;
       for (const child of children) state.children[child.student_id] = { attendance: resource(), savings: resource(), payments: resource(), leaves: resource(),
         profile: { ...resource(), started: false, refreshing: false },
         timetable: { loading: true, pending: false, date: '', error: '', result: undefined },
@@ -379,8 +381,7 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
     }
     const attendance = page !== 'calendar' && (!section || section === 'attendance');
     const timetable = page === 'child' && (!section || section === 'timetable');
-    const finance = guardian && page !== 'calendar' && (!section || section === 'money');
-    const money = finance && (!quiet || !state.money) ? (async () => {
+    const money = savings && (!quiet || !state.money) ? (async () => {
       try {
         const module = await sharedMoney();
         if (version === ownVersion && typeof module.computeSavingsBalance === 'function') state.money = module.computeSavingsBalance;
@@ -408,9 +409,9 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
     })() : Promise.resolve(state.schoolDays);
     if (attendance || timetable) schoolDaysPending = schoolDays;
     const jobs = [money, schoolDays];
-    if (quiet && finance && (section === 'money' || state.slips.started)) jobs.push(loadPaymentSlips({ quiet: true }));
+    if (quiet && guardianFinance && (section === 'money' || state.slips.started)) jobs.push(loadPaymentSlips({ quiet: true }));
     if (page === 'all' || page === 'home') jobs.push(fetchRows(state.feed, 'parent_feed', { p_days: 14 },
-      rows => guardian ? rows : rows.filter(row => row.kind === 'attendance')));
+      rows => guardian ? rows : rows.filter(row => row.kind === 'attendance' || row.kind === 'savings')));
     if (page === 'all' || page === 'calendar') jobs.push(fetchRows(state.calendar, 'public_calendar', { p_from: shiftDate(state.today, -7), p_to: shiftDate(state.today, 120) }));
     for (const child of children) {
       if (page === 'calendar' || (page === 'child' && String(child.student_id) !== studentId)) continue;
@@ -422,12 +423,12 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
         rows => schoolYearAttendance(rows, metadata));
       }));
       if (attendance && guardian) jobs.push(fetchRows(target.leaves, 'my_leave_requests', args));
-      if (finance) jobs.push(fetchRows(target.savings, 'child_savings', args));
-      if (finance && page !== 'home') jobs.push(fetchRows(target.payments, 'child_payments', { ...args, p_limit: 50 }));
+      if (savings) jobs.push(fetchRows(target.savings, 'child_savings', args));
+      if (guardianFinance && page !== 'home') jobs.push(fetchRows(target.payments, 'child_payments', { ...args, p_limit: 50 }));
       if (quiet && page === 'child') {
         if (timetable) jobs.push(loadTimetable(child.student_id, { quiet: true }));
         if (guardian && (!section || section === 'transport')) jobs.push(loadTransport(child.student_id, { quiet: true }));
-        if (finance) jobs.push(loadFeeNotices(child.student_id, { quiet: true }));
+        if (guardianFinance) jobs.push(loadFeeNotices(child.student_id, { quiet: true }));
         const refreshGrades = target.grades?.started && (!section || section === 'grades');
         if (refreshGrades) {
           jobs.push(loadGradeTerms(child.student_id, { force: true }));
@@ -1110,6 +1111,10 @@ export function homeSummary(children, read, student = false) {
   const holidayLabel = holiday ? `วันหยุด${holiday.name ? ` · ${holiday.name}` : ''}` : '';
   const pending = attendance.some(data => !data || data.loading);
   const failed = attendance.some(data => data?.error);
+  const amounts = records.map(record => savingsBalance(record?.savings, read.money));
+  const savingsBusy = !!read.moneyLoading || records.some(record => !record?.savings || record.savings.loading);
+  const savings = savingsBusy ? 'กำลังโหลด…' : amounts.includes(null) ? 'ยังแสดงยอดไม่ได้'
+    : baht(amounts.reduce((sum, value) => sum + value, 0));
   if (student && !pending && !failed && rows.length) {
     const { status, recorded_at: recordedAt } = rows[0];
     const timestamp = Date.parse(recordedAt);
@@ -1117,22 +1122,19 @@ export function homeSummary(children, read, student = false) {
       attendanceBusy: false,
       attendance: attendanceLabels[status] ?? status,
       attendanceDetail: Number.isFinite(timestamp) ? `เช็คชื่อ ${bangkokClock.format(timestamp)}` : '',
+      savingsBusy, savings,
     };
   }
   const present = rows.filter(row => ['มา', 'มาสาย'].includes(row.status)).length;
-  const summary = {
+  return {
     attendanceBusy: pending,
     attendance: pending ? 'กำลังโหลด…' : failed ? 'ยังแสดงข้อมูลไม่ได้' : !rows.length
       ? (holidayLabel || (weekend ? '—' : 'ยังไม่เช็คชื่อ')) : `${present} / ${children.length} คน`,
     attendanceDetail: pending || failed ? 'ตรวจข้อมูลการมาเรียน' : holiday && rows.length < children.length
       ? (rows.length ? accountCopy(student, 'partialHoliday') : 'วันหยุดโรงเรียน') : rows.length < children.length && rows.length
       ? `ยังไม่เช็คชื่อ ${children.length - rows.length} คน` : weekend && !rows.length ? 'ไม่มีรายการเช็คชื่อในวันหยุด' : !rows.length ? 'รอครูบันทึกการมาเรียน' : 'มาเรียน รวมมาสาย',
+    savingsBusy, savings,
   };
-  if (student) return summary;
-  const amounts = records.map(record => savingsBalance(record?.savings, read.money));
-  const savingsPending = read.moneyLoading || records.some(record => !record || record.savings.loading);
-  return { ...summary, savingsBusy: savingsPending,
-    savings: savingsPending ? 'กำลังโหลด…' : amounts.some(value => value === null) ? 'ยังแสดงยอดไม่ได้' : baht(amounts.reduce((sum, value) => sum + value, 0)) };
 }
 
 export function splitFeed(rows, children, selectedId, today) {
@@ -1906,11 +1908,21 @@ function gradeTile(child, grades, href) {
   }
   return childTile(childSections.grades, 'book', { href, value, busy, detail });
 }
-function moneyTile(data, read, href) {
-  const balance = savingsBalance(data?.savings, read.money);
+function moneyTile(data, read, href, student) {
+  const savings = data?.savings;
+  const balance = savingsBalance(savings, read.money);
+  const value = balance === null ? '' : baht(balance);
+  const busy = !savings || savings.loading || read.moneyLoading;
+  if (student) {
+    const latest = savings?.rows.at(-1);
+    return childTile('เงินออม', 'wallet', { href, value, busy,
+      detail: balance === null ? 'ยังแสดงยอดไม่ได้' : latest
+        ? `${latest.kind}ล่าสุด ${thaiDate(latest.txn_date, { year: undefined })}` : 'ยังไม่มีรายการ',
+    });
+  }
   const paid = data?.payments.rows.reduce((latest, row) => validSchoolDate(row.paid_on) && row.paid_on > latest ? row.paid_on : latest, '');
   return childTile(childSections.money, 'wallet', {
-    href, value: balance === null ? '' : baht(balance), busy: !data || data.savings.loading || read.moneyLoading,
+    href, value, busy,
     detail: balance === null ? 'ยังแสดงยอดไม่ได้' : data.payments.loading ? 'กำลังโหลดประวัติการชำระ…'
       : data.payments.error ? 'ยังแสดงประวัติการชำระไม่ได้' : validSchoolDate(paid)
         ? `ชำระล่าสุด ${thaiDate(paid, { year: undefined })}` : 'ยังไม่มีประวัติการชำระ',
@@ -1931,7 +1943,7 @@ export function childTilesMarkup(child, data, read, now = new Date(), student = 
       : data?.attendance.error ? 'ยังแสดงข้อมูลไม่ได้' : 'ยังไม่มีข้อมูล',
     extra: secondary && currentTerm ? attendanceTileNote(subjectEntry) : '',
   }) + (isKindergarten(child) ? '' : gradeTile(child, data?.grades, link + '/grades')) +
-    (student ? '' : moneyTile(data, read, link + '/money')) + childTile(profileLabel(hasHealth), hasHealth ? 'heart' : 'user', {
+    moneyTile(data, read, link + '/money', student) + childTile(profileLabel(hasHealth), hasHealth ? 'heart' : 'user', {
     href: link + '/profile', busy: !data || data.profile.loading, warning: warnings.length > 0,
     detail: data?.profile.error ? 'ยังแสดงข้อมูลไม่ได้' : warnings.length === 1 && warnings[0][0] === 'drug_allergy' ? 'แพ้ยา 1 รายการ'
       : warnings.length ? `มีข้อควรระวัง ${warnings.length} รายการ` : bloodType ? `กรุ๊ปเลือด ${bloodType}`
@@ -2398,7 +2410,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     if (!section) return Promise.all([reads.loadProfile(id), reads.loadGradeSummary(id),
       reads.loadSubjectAttendance(id, { summary: true }), reads.loadDevelopment(id, { summary: true }), reads.loadTimetable(id),
       ...(ownsGuardianChild(id) ? [reads.loadTransport(id), reads.loadFeeNotices(id)] : [])]);
-    if (section === 'money') return Promise.all([reads.loadFeeNotices(id), reads.loadPaymentSlips()]);
+    if (section === 'money' && ownsGuardianChild(id)) return Promise.all([reads.loadFeeNotices(id), reads.loadPaymentSlips()]);
     if (section === 'timetable') return reads.loadTimetable(id);
     if (section === 'transport') return reads.loadTransport(id);
     if (section === 'attendance') return reads.loadSubjectAttendance(id);
@@ -2510,7 +2522,7 @@ const accountPhrases = {
   missing: ['ไม่พบข้อมูลลูก', 'ไม่พบข้อมูลของฉัน'],
   linked: ['ลูกที่ผูกกับบัญชี', 'ข้อมูลของฉัน'],
   feedName: ['ลูกของฉัน', 'นักเรียน'],
-  feedEmpty: ['เมื่อครูเช็คชื่อหรือมีรายการชำระ จะขึ้นที่นี่', 'เมื่อครูเช็คชื่อ จะขึ้นที่นี่'],
+  feedEmpty: ['เมื่อครูเช็คชื่อหรือมีรายการชำระ จะขึ้นที่นี่', 'เมื่อครูเช็คชื่อหรือมีรายการเงินออม จะขึ้นที่นี่'],
   partialHoliday: ['ไม่มีรายการเช็คชื่อของลูกบางคนในวันหยุด', 'ไม่มีรายการเช็คชื่อบางรายการในวันหยุด'],
   pushOff: ['รับแจ้งเตือนเมื่อลูกขาดเรียน ผลใบลา และใบแจ้งค่าธรรมเนียม', 'รับแจ้งเตือนเมื่อประกาศผลการเรียน และเมื่อขาดเรียนใกล้เกณฑ์ มส.'],
   install: ['เพื่อรับแจ้งเตือนเมื่อลูกขาดเรียน', 'เพื่อรับแจ้งเตือนผลการเรียน'],
@@ -3091,7 +3103,8 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
         <a id="notification-bell" class="notification-bell" href="#notifications" aria-label="${s.inbox.loadedAt ? unreadLabel(unread) : 'แจ้งเตือน'}">${icon('bell')}${unread ? `<span aria-hidden="true">${unread > 9 ? '9+' : unread}</span>` : ''}</a></div></header>
         ${student ? '' : `<div class="child-filters" role="group" aria-label="กรองตามลูก"><button id="child-filter-all" class="filter-chip" aria-pressed="${selectedChildId === null}">ทุกคน</button>
         ${s.children.map((child, index) => `<button id="child-filter-${index}" class="filter-chip" data-child-id="${escapeHtml(child.student_id)}" aria-label="ดูข้อมูลของ ${escapeHtml(child.name)}" aria-pressed="${String(child.student_id) === selectedChildId}">${escapeHtml(firstName(child.nickname || child.name) || 'ลูกของฉัน')}</button>`).join('')}</div>`}
-        <div class="home-content"><div class="summary-grid${student ? ' summary-grid-single' : ''}"><div aria-busy="${summary.attendanceBusy}"><h2>มาเรียนวันนี้</h2><strong>${summary.attendanceBusy ? busyIcon() : ''}${escapeHtml(summary.attendance)}</strong>${summary.attendanceDetail ? `<p>${escapeHtml(summary.attendanceDetail)}</p>` : ''}</div>${student ? '' : `<div aria-busy="${summary.savingsBusy}"><h2>เงินออมรวม</h2><strong>${summary.savingsBusy ? busyIcon() : ''}${escapeHtml(summary.savings)}</strong><p>ของลูกที่เลือก</p></div>`}</div>
+        <div class="home-content"><div class="summary-grid"><div aria-busy="${summary.attendanceBusy}"><h2>มาเรียนวันนี้</h2><strong>${summary.attendanceBusy ? busyIcon() : ''}${escapeHtml(summary.attendance)}</strong>${summary.attendanceDetail ? `<p>${escapeHtml(summary.attendanceDetail)}</p>` : ''}</div>
+        <div aria-busy="${summary.savingsBusy}"><h2>${student ? 'เงินออม' : 'เงินออมรวม'}</h2><strong>${summary.savingsBusy ? busyIcon() : ''}${escapeHtml(summary.savings)}</strong>${student ? '' : '<p>ของลูกที่เลือก</p>'}</div></div>
         ${pushSettingsMarkup({ ...s.push, dismissed: pushDismissed }, true, student)}
         <ul class="children" aria-label="${accountCopy(student, 'linked')}">${filterChildren(s.children, selectedChildId).map(child => childMarkup(child, s.children.indexOf(child), student)).join('')}</ul>
         ${summary.attendance === 'ยังแสดงข้อมูลไม่ได้' || summary.savings === 'ยังแสดงยอดไม่ได้' ? '<button class="button quiet retry-data">ลองโหลดข้อมูลใหม่</button>' : ''}
@@ -3127,7 +3140,8 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       const data = s.read.children[id];
       if (detailChildId !== id) { detailChildId = id; detailMonth = s.read.today.slice(0, 7); expandedSavings = false; }
       const sectionTitle = section === 'profile' ? profileLabel(hasHealthData(loadedProfile(data?.profile)))
-        : section === 'development' && isKindergarten(child) ? kindergartenSections.development : childSections[section];
+        : section === 'development' && isKindergarten(child) ? kindergartenSections.development
+          : section === 'money' && student ? 'เงินออม' : childSections[section];
       const title = section ? `${sectionTitle} · ${child.name}` : child.name;
       doc.title = `${title} — CRS MIS`;
       if (!section) {
@@ -3159,9 +3173,10 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
         } else if (section === 'transport') {
           content = transportMarkup(data?.transport);
         } else if (section === 'money') {
-          content = feeNoticesMarkup(data?.feeNotices, true) + paymentSlipsMarkup(s.read.slips, id, cancellingSlip, slipRowErrors) +
-            `<section class="data-card" aria-busy="${!data || data.savings.loading || s.read.moneyLoading}"><h2>เงินออม</h2>${savingsMarkup(data?.savings, s.read.money, expandedSavings, s.read.moneyLoading)}</section>
-            <section class="data-card" aria-busy="${!data || data.payments.loading}"><h2>ประวัติการชำระ</h2>${paymentsMarkup(data?.payments)}</section>`;
+          const savings = `<section class="data-card"${student ? ' aria-label="เงินออม"' : ''} aria-busy="${!data || data.savings.loading || s.read.moneyLoading}">${student ? '' : '<h2>เงินออม</h2>'}${savingsMarkup(data?.savings, s.read.money, expandedSavings, s.read.moneyLoading)}</section>`;
+          content = student ? savings : feeNoticesMarkup(data?.feeNotices, true) +
+            paymentSlipsMarkup(s.read.slips, id, cancellingSlip, slipRowErrors) + savings +
+            `\n            <section class="data-card" aria-busy="${!data || data.payments.loading}"><h2>ประวัติการชำระ</h2>${paymentsMarkup(data?.payments)}</section>`;
         } else {
           content = profileMarkup(data?.profile);
         }
@@ -3174,7 +3189,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       main.querySelector('#retry-timetable')?.addEventListener('click', () => { void controller.retryTimetable(id); });
       main.querySelector('#retry-transport')?.addEventListener('click', () => { void controller.retryTransport(id); });
       main.querySelector('#retry-fee-notices')?.addEventListener('click', () => { void controller.retryFeeNotices(id); });
-      if (section === 'money') { bindSlipActions(id); slipOverlay?.updateBalances?.(); }
+      if (section === 'money' && !student) { bindSlipActions(id); slipOverlay?.updateBalances?.(); }
       main.querySelectorAll('[data-timetable-day]').forEach(button => button.addEventListener('click', () => {
         timetableDay = Number(button.dataset.timetableDay); controller.notify();
       }));
