@@ -159,7 +159,10 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 .filter-chip[aria-pressed="true"] { background: var(--white); color: var(--teal); box-shadow: var(--shadow); }
 .filter-chip:focus-visible { outline-color: var(--white); outline-offset: 2px; }
 .home-content { padding: 6px max(16px, env(safe-area-inset-right)) 12px max(16px, env(safe-area-inset-left)); }
+.student-home .home-header { padding-bottom: 24px; }
+.student-home .home-content { padding-top: 12px; }
 .summary-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0 0 18px; }
+.summary-grid-single { grid-template-columns: minmax(0, 1fr); }
 .summary-grid > div { background: var(--white); border-radius: 18px; box-shadow: var(--shadow); padding: 12px 14px; }
 .summary-grid h2 { font-size: .8125rem; font-weight: 400; color: var(--muted); margin: 0; }
 .summary-grid strong { display: block; font-size: 1.5rem; line-height: 1.5; }

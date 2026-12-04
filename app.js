@@ -42,11 +42,27 @@ function childLocation(hash) {
 }
 function childHref(id) { return `#child/${encodeURIComponent(id)}`; }
 
+export function isStudentAccount(children) {
+  return children.length > 0 && children.every(child => child.is_self === true);
+}
+
+function studentHubRedirect(children, hash) {
+  if (!isStudentAccount(children)) return '';
+  if (hash === '#redeem') return childHref(children[0].student_id);
+  if (/^(?:#child\/[^/]+\/(?:money|transport)|#leave\/[^/]+)$/.test(hash)) {
+    const { id } = childLocation(hash);
+    const child = children.find(item => String(item.student_id) === id) || children[0];
+    return childHref(child.student_id);
+  }
+  return '';
+}
+
 export function routeFor({ session, loaded, loading, loadError, children }, hash) {
   if (!session) return 'login';
   if (loading || (!loaded && !loadError)) return 'loading';
   if (loadError) return 'error';
   if (!children.length) return 'redeem';
+  if (studentHubRedirect(children, hash)) return 'child';
   if (/^#child\/[^/]+$/.test(hash)) return 'child';
   if (/^#child\/[^/]+\/[^/]+$/.test(hash)) {
     const { id, section } = childLocation(hash);
@@ -70,7 +86,14 @@ export function authErrorMessage(error) {
   return 'เข้าสู่ระบบไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองอีกครั้ง';
 }
 
+const inviteAccountErrors = {
+  student_account: 'บัญชีนี้เป็นบัญชีนักเรียน ใช้รหัสผู้ปกครองไม่ได้ · ผู้ปกครองต้องเข้าด้วย Gmail ของตัวเอง',
+  not_student_account: 'รหัสนี้เป็นรหัสนักเรียน ต้องเข้าด้วย Gmail ของนักเรียนเอง ไม่ใช่บัญชีผู้ปกครองหรือครู',
+  other_student: 'บัญชีนี้ผูกกับนักเรียนคนอื่นแล้ว · ใช้ Gmail ของนักเรียนคนนี้',
+};
+
 export function redeemErrorMessage(result) {
+  if (Object.hasOwn(inviteAccountErrors, result?.error)) return inviteAccountErrors[result.error];
   if (result?.error === 'invalid_code') {
     const remaining = Number.isInteger(result.remaining) && result.remaining >= 0
       ? ` · กรอกได้อีก ${result.remaining} ครั้งในชั่วโมงนี้` : '';
@@ -313,9 +336,10 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
     if (!quiet) reset();
     const ownVersion = version;
     const notices = [];
+    const guardian = !isStudentAccount(children);
     state.today = bangkokDate(now()); state.loading = true;
     if (!quiet) {
-      state.moneyLoading = true;
+      state.moneyLoading = guardian;
       for (const child of children) state.children[child.student_id] = { attendance: resource(), savings: resource(), payments: resource(), leaves: resource(),
         profile: { ...resource(), started: false, refreshing: false },
         timetable: { loading: true, pending: false, date: '', error: '', result: undefined },
@@ -355,7 +379,7 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
     }
     const attendance = page !== 'calendar' && (!section || section === 'attendance');
     const timetable = page === 'child' && (!section || section === 'timetable');
-    const finance = page !== 'calendar' && (!section || section === 'money');
+    const finance = guardian && page !== 'calendar' && (!section || section === 'money');
     const money = finance && (!quiet || !state.money) ? (async () => {
       try {
         const module = await sharedMoney();
@@ -384,8 +408,9 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
     })() : Promise.resolve(state.schoolDays);
     if (attendance || timetable) schoolDaysPending = schoolDays;
     const jobs = [money, schoolDays];
-    if (quiet && (section === 'money' || (finance && state.slips.started))) jobs.push(loadPaymentSlips({ quiet: true }));
-    if (page === 'all' || page === 'home') jobs.push(fetchRows(state.feed, 'parent_feed', { p_days: 14 }));
+    if (quiet && finance && (section === 'money' || state.slips.started)) jobs.push(loadPaymentSlips({ quiet: true }));
+    if (page === 'all' || page === 'home') jobs.push(fetchRows(state.feed, 'parent_feed', { p_days: 14 },
+      rows => guardian ? rows : rows.filter(row => row.kind === 'attendance')));
     if (page === 'all' || page === 'calendar') jobs.push(fetchRows(state.calendar, 'public_calendar', { p_from: shiftDate(state.today, -7), p_to: shiftDate(state.today, 120) }));
     for (const child of children) {
       if (page === 'calendar' || (page === 'child' && String(child.student_id) !== studentId)) continue;
@@ -395,12 +420,13 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
         return fetchRows(target.attendance, 'child_attendance', { ...args,
           p_from: metadata?.year_start || shiftDate(state.today, -400), p_to: state.today },
         rows => schoolYearAttendance(rows, metadata));
-      }), fetchRows(target.leaves, 'my_leave_requests', args));
+      }));
+      if (attendance && guardian) jobs.push(fetchRows(target.leaves, 'my_leave_requests', args));
       if (finance) jobs.push(fetchRows(target.savings, 'child_savings', args));
       if (finance && page !== 'home') jobs.push(fetchRows(target.payments, 'child_payments', { ...args, p_limit: 50 }));
       if (quiet && page === 'child') {
         if (timetable) jobs.push(loadTimetable(child.student_id, { quiet: true }));
-        if (!section || section === 'transport') jobs.push(loadTransport(child.student_id, { quiet: true }));
+        if (guardian && (!section || section === 'transport')) jobs.push(loadTransport(child.student_id, { quiet: true }));
         if (finance) jobs.push(loadFeeNotices(child.student_id, { quiet: true }));
         const refreshGrades = target.grades?.started && (!section || section === 'grades');
         if (refreshGrades) {
@@ -1072,7 +1098,10 @@ export function savingsBalance(data, money) {
   try { const value = money(data.rows); return Number.isFinite(value) ? value : null; }
   catch { return null; }
 }
-export function homeSummary(children, read) {
+
+const attendanceLabels = { มา: 'มาเรียนแล้ว', มาสาย: 'มาสาย', ขาด: 'ขาดเรียน', ลาป่วย: 'ลาป่วย', ลากิจ: 'ลากิจ' };
+
+export function homeSummary(children, read, student = false) {
   const records = children.map(child => read.children[child.student_id]);
   const attendance = records.map(record => record?.attendance);
   const rows = attendance.flatMap(data => data?.rows.filter(row => row.attend_date === read.today) || []);
@@ -1081,16 +1110,29 @@ export function homeSummary(children, read) {
   const holidayLabel = holiday ? `วันหยุด${holiday.name ? ` · ${holiday.name}` : ''}` : '';
   const pending = attendance.some(data => !data || data.loading);
   const failed = attendance.some(data => data?.error);
+  if (student && !pending && !failed && rows.length) {
+    const { status, recorded_at: recordedAt } = rows[0];
+    const timestamp = Date.parse(recordedAt);
+    return {
+      attendanceBusy: false,
+      attendance: attendanceLabels[status] ?? status,
+      attendanceDetail: Number.isFinite(timestamp) ? `เช็คชื่อ ${bangkokClock.format(timestamp)}` : '',
+    };
+  }
   const present = rows.filter(row => ['มา', 'มาสาย'].includes(row.status)).length;
+  const summary = {
+    attendanceBusy: pending,
+    attendance: pending ? 'กำลังโหลด…' : failed ? 'ยังแสดงข้อมูลไม่ได้' : !rows.length
+      ? (holidayLabel || (weekend ? '—' : 'ยังไม่เช็คชื่อ')) : `${present} / ${children.length} คน`,
+    attendanceDetail: pending || failed ? 'ตรวจข้อมูลการมาเรียน' : holiday && rows.length < children.length
+      ? (rows.length ? accountCopy(student, 'partialHoliday') : 'วันหยุดโรงเรียน') : rows.length < children.length && rows.length
+      ? `ยังไม่เช็คชื่อ ${children.length - rows.length} คน` : weekend && !rows.length ? 'ไม่มีรายการเช็คชื่อในวันหยุด' : !rows.length ? 'รอครูบันทึกการมาเรียน' : 'มาเรียน รวมมาสาย',
+  };
+  if (student) return summary;
   const amounts = records.map(record => savingsBalance(record?.savings, read.money));
   const savingsPending = read.moneyLoading || records.some(record => !record || record.savings.loading);
-  return { attendanceBusy: pending, savingsBusy: savingsPending,
-  attendance: pending ? 'กำลังโหลด…' : failed ? 'ยังแสดงข้อมูลไม่ได้' : !rows.length
-    ? (holidayLabel || (weekend ? '—' : 'ยังไม่เช็คชื่อ')) : `${present} / ${children.length} คน`,
-  attendanceDetail: pending || failed ? 'ตรวจข้อมูลการมาเรียน' : holiday && rows.length < children.length
-    ? (rows.length ? 'ไม่มีรายการเช็คชื่อของลูกบางคนในวันหยุด' : 'วันหยุดโรงเรียน') : rows.length < children.length && rows.length
-    ? `ยังไม่เช็คชื่อ ${children.length - rows.length} คน` : weekend && !rows.length ? 'ไม่มีรายการเช็คชื่อในวันหยุด' : !rows.length ? 'รอครูบันทึกการมาเรียน' : 'มาเรียน รวมมาสาย',
-  savings: savingsPending ? 'กำลังโหลด…' : amounts.some(value => value === null) ? 'ยังแสดงยอดไม่ได้' : baht(amounts.reduce((sum, value) => sum + value, 0)) };
+  return { ...summary, savingsBusy: savingsPending,
+    savings: savingsPending ? 'กำลังโหลด…' : amounts.some(value => value === null) ? 'ยังแสดงยอดไม่ได้' : baht(amounts.reduce((sum, value) => sum + value, 0)) };
 }
 
 export function splitFeed(rows, children, selectedId, today) {
@@ -1099,21 +1141,21 @@ export function splitFeed(rows, children, selectedId, today) {
   return { today: filtered.filter(row => bangkokDate(new Date(row.happened_at)) === today),
     earlier: filtered.filter(row => bangkokDate(new Date(row.happened_at)) !== today) };
 }
-export function feedText(row, child) {
-  const name = firstName(child.nickname || child.name) || 'ลูกของฉัน';
-  if (row.kind === 'attendance') return `${name} ${{ มา: 'มาเรียนแล้ว', มาสาย: 'มาสาย', ขาด: 'ขาดเรียน', ลาป่วย: 'ลาป่วย', ลากิจ: 'ลากิจ' }[row.label] || row.label}`;
+export function feedText(row, child, student = false) {
+  const name = firstName(child.nickname || child.name) || accountCopy(student, 'feedName');
+  if (row.kind === 'attendance') return `${name} ${attendanceLabels[row.label] || row.label}`;
   if (row.kind === 'savings') return `${name} ${row.label === 'ฝาก' ? 'ฝากเงินออม' : row.label === 'ถอน' ? 'ถอนเงินออม' : row.label === 'หักค่ารถ' ? 'หักค่ารถจากเงินออม' : row.label === 'หักค่าใช้จ่าย' ? 'หักค่าใช้จ่ายจากเงินออม' : row.label} ${baht(row.amount)}`;
   return `${name} ชำระ${row.kind === 'fee' ? 'ค่าธรรมเนียม' : 'ค่ารถ'} ${baht(row.amount)}${row.kind === 'fee' && row.ref ? ` · ใบเสร็จ ${row.ref}` : ''}`;
 }
 
-export function feedMarkup(rows, children, today) {
+export function feedMarkup(rows, children, today, student = false) {
   return rows.map(row => {
     const index = children.findIndex(child => String(child.student_id) === String(row.student_id));
     if (index < 0) return '';
     const day = bangkokDate(new Date(row.happened_at));
     const date = day === today ? 'วันนี้' : day === shiftDate(today, -1) ? 'เมื่อวาน' : thaiDate(day);
     const time = new Intl.DateTimeFormat('th-TH', { timeZone: 'Asia/Bangkok', hour: '2-digit', minute: '2-digit' }).format(new Date(row.happened_at));
-    return `<li class="feed-item"><span class="feed-icon tone-${childTone(index)}">${icon(row.kind === 'attendance' ? 'attendance' : row.kind === 'savings' ? 'wallet' : row.kind === 'fee' ? 'receipt' : 'bus')}</span><div><p class="${row.kind === 'attendance' && row.label === 'ขาด' ? 'absence' : ''}">${escapeHtml(feedText(row, children[index]))}</p><time datetime="${escapeHtml(row.happened_at)}">${escapeHtml(date)} · ${escapeHtml(time)} น.</time></div></li>`;
+    return `<li class="feed-item"><span class="feed-icon tone-${childTone(index)}">${icon(row.kind === 'attendance' ? 'attendance' : row.kind === 'savings' ? 'wallet' : row.kind === 'fee' ? 'receipt' : 'bus')}</span><div><p class="${row.kind === 'attendance' && row.label === 'ขาด' ? 'absence' : ''}">${escapeHtml(feedText(row, children[index], student))}</p><time datetime="${escapeHtml(row.happened_at)}">${escapeHtml(date)} · ${escapeHtml(time)} น.</time></div></li>`;
   }).join('');
 }
 
@@ -1864,13 +1906,22 @@ function gradeTile(child, grades, href) {
   }
   return childTile(childSections.grades, 'book', { href, value, busy, detail });
 }
-export function childTilesMarkup(child, data, read, now = new Date()) {
+function moneyTile(data, read, href) {
+  const balance = savingsBalance(data?.savings, read.money);
+  const paid = data?.payments.rows.reduce((latest, row) => validSchoolDate(row.paid_on) && row.paid_on > latest ? row.paid_on : latest, '');
+  return childTile(childSections.money, 'wallet', {
+    href, value: balance === null ? '' : baht(balance), busy: !data || data.savings.loading || read.moneyLoading,
+    detail: balance === null ? 'ยังแสดงยอดไม่ได้' : data.payments.loading ? 'กำลังโหลดประวัติการชำระ…'
+      : data.payments.error ? 'ยังแสดงประวัติการชำระไม่ได้' : validSchoolDate(paid)
+        ? `ชำระล่าสุด ${thaiDate(paid, { year: undefined })}` : 'ยังไม่มีประวัติการชำระ',
+    extra: feeNoticesTileWarning(data?.feeNotices),
+  });
+}
+export function childTilesMarkup(child, data, read, now = new Date(), student = false) {
   const currentTerm = attendanceTerms(read.schoolDays, read.today).at(-1);
   const link = childHref(child.student_id), stats = attendanceStats(data?.attendance, read, currentTerm);
   const secondary = isSecondary(child);
   const subjectEntry = currentTerm && data?.attendanceView?.entries.get(academicTermKey(currentTerm));
-  const balance = savingsBalance(data?.savings, read.money);
-  const paid = data?.payments.rows.reduce((latest, row) => validSchoolDate(row.paid_on) && row.paid_on > latest ? row.paid_on : latest, '');
   const profile = loadedProfile(data?.profile), hasHealth = hasHealthData(profile);
   const warnings = hasHealth ? healthWarnings(profile) : [];
   const bloodType = profileText(profile?.blood_type), studentNo = profileText(profile?.student_no);
@@ -1879,20 +1930,15 @@ export function childTilesMarkup(child, data, read, now = new Date()) {
     detail: stats ? [currentTerm ? `ภาค ${currentTerm.term}/${currentTerm.year}` : schoolYearLabel(stats.year), `ขาด ${stats.absent} ลา ${stats.leave} สาย ${stats.late}`].filter(Boolean).join(' · ')
       : data?.attendance.error ? 'ยังแสดงข้อมูลไม่ได้' : 'ยังไม่มีข้อมูล',
     extra: secondary && currentTerm ? attendanceTileNote(subjectEntry) : '',
-  }) + (isKindergarten(child) ? '' : gradeTile(child, data?.grades, link + '/grades')) + childTile(childSections.money, 'wallet', {
-    href: link + '/money', value: balance === null ? '' : baht(balance), busy: !data || data.savings.loading || read.moneyLoading,
-    detail: balance === null ? 'ยังแสดงยอดไม่ได้' : data.payments.loading ? 'กำลังโหลดประวัติการชำระ…'
-      : data.payments.error ? 'ยังแสดงประวัติการชำระไม่ได้' : validSchoolDate(paid)
-        ? `ชำระล่าสุด ${thaiDate(paid, { year: undefined })}` : 'ยังไม่มีประวัติการชำระ',
-    extra: feeNoticesTileWarning(data?.feeNotices),
-  }) + childTile(profileLabel(hasHealth), hasHealth ? 'heart' : 'user', {
+  }) + (isKindergarten(child) ? '' : gradeTile(child, data?.grades, link + '/grades')) +
+    (student ? '' : moneyTile(data, read, link + '/money')) + childTile(profileLabel(hasHealth), hasHealth ? 'heart' : 'user', {
     href: link + '/profile', busy: !data || data.profile.loading, warning: warnings.length > 0,
     detail: data?.profile.error ? 'ยังแสดงข้อมูลไม่ได้' : warnings.length === 1 && warnings[0][0] === 'drug_allergy' ? 'แพ้ยา 1 รายการ'
       : warnings.length ? `มีข้อควรระวัง ${warnings.length} รายการ` : bloodType ? `กรุ๊ปเลือด ${bloodType}`
         : hasHealth ? 'ดูข้อมูลสุขภาพ' : studentNo ? `เลขประจำตัว ${studentNo}` : 'ดูข้อมูลประจำตัว',
-  }) + childTile('ยื่นใบลา', 'receipt', { href: `#leave/${encodeURIComponent(child.student_id)}`, detail: 'แจ้งลาป่วย/ลากิจ' }) +
+  }) + (student ? '' : childTile('ยื่นใบลา', 'receipt', { href: `#leave/${encodeURIComponent(child.student_id)}`, detail: 'แจ้งลาป่วย/ลากิจ' })) +
     developmentTile(child, data?.development, link) + timetableTile(data?.timetable, link + '/timetable', now) +
-    transportTile(data?.transport, link + '/transport');
+    (student ? '' : transportTile(data?.transport, link + '/transport'));
 }
 export function savingsMarkup(data, money, expanded = false, moneyLoading = false) {
   const unavailable = resourceMarkup(data);
@@ -2026,7 +2072,7 @@ function iosInstallSteps() {
   return `<ol class="install-steps"><li>แตะ ${icon('share')} แชร์ ใน Safari</li><li>เลือก ${icon('add')} เพิ่มลงในหน้าจอโฮม</li></ol>`;
 }
 
-export function pushSettingsMarkup(device, invite = false) {
+export function pushSettingsMarkup(device, invite = false, student = false) {
   if (invite && (device.status !== 'off' || device.dismissed)) return '';
   const enabling = device.busy === 'enable', disabling = device.busy === 'disable';
   const status = {
@@ -2035,7 +2081,7 @@ export function pushSettingsMarkup(device, invite = false) {
     unsupported: 'อุปกรณ์นี้ยังรับแจ้งเตือนไม่ได้ · ดูการแจ้งเตือนได้ที่กระดิ่งในหน้าแรก',
     denied: 'ปิดการแจ้งเตือนไว้ในตั้งค่าเครื่อง — เปิดได้ที่ตั้งค่าของเบราว์เซอร์/แอป',
     enabled: 'เครื่องนี้รับแจ้งเตือนแล้ว',
-    off: 'รับแจ้งเตือนเมื่อลูกขาดเรียน ผลใบลา และใบแจ้งค่าธรรมเนียม',
+    off: accountCopy(student, 'pushOff'),
   };
   const symbol = { loading: 'hourglass', install: 'phone', unsupported: 'info', denied: 'alert', enabled: 'check', off: 'bell' };
   return `<section class="data-card push-card" aria-labelledby="push-heading" aria-busy="${!!device.busy}">
@@ -2111,7 +2157,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
       }
     } catch {
       if (ownEpoch !== epoch || ownRequest !== request) return;
-      state.loadError = 'โหลดรายชื่อลูกไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วกดลองใหม่';
+      state.loadError = 'โหลดข้อมูลไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วกดลองใหม่';
     } finally {
       if (ownEpoch === epoch && ownRequest === request) { state.loading = false; notify(); }
     }
@@ -2145,7 +2191,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     }
   }
   async function redeem() {
-    if (!state.session || state.signoutBusy || state.redeemBusy ||
+    if (!state.session || state.signoutBusy || state.redeemBusy || isStudentAccount(state.children) ||
         state.lockedUntil > Date.now() || inviteCharacters(state.code).length !== 8) return;
     const ownEpoch = epoch;
     state.redeemBusy = true; state.redeemError = ''; state.success = ''; notify();
@@ -2155,7 +2201,8 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
       if (error) throw error;
       if (data?.ok === true && data.student) {
         state.code = '';
-        state.success = `ผูกกับ ${data.student.name} (${classLabel(data.student)}) แล้ว`;
+        const subject = data.kind === 'student' ? 'ผูกบัญชีนักเรียน' : 'ผูกกับ';
+        state.success = `${subject} ${data.student.name} (${classLabel(data.student)}) แล้ว`;
         // Preserve the success notice while refreshing the server's full list.
         await loadChildren();
         return true;
@@ -2182,9 +2229,10 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     state.cancelBusyId = ''; state.cancelError = '';
   }
   const ownsChild = id => !!state.session && !state.signoutBusy && state.children.some(child => String(child.student_id) === String(id));
+  const ownsGuardianChild = id => ownsChild(id) && !isStudentAccount(state.children);
   async function submitLeave() {
     const draft = state.leaveDraft;
-    if (!draft || !ownsChild(draft.studentId) || state.leaveBusy || state.cancelBusyId) return false;
+    if (!draft || !ownsGuardianChild(draft.studentId) || state.leaveBusy || state.cancelBusyId) return false;
     draft.errors = validateLeave(draft);
     state.leaveError = '';
     if (Object.keys(draft.errors).length) { notify(); return false; }
@@ -2206,7 +2254,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     } finally { if (ownEpoch === epoch && ownMutation === mutation) { state.leaveBusy = false; notify(); } }
   }
   async function cancelLeave(studentId, id) {
-    if (!ownsChild(studentId) || state.cancelBusyId || state.leaveBusy ||
+    if (!ownsGuardianChild(studentId) || state.cancelBusyId || state.leaveBusy ||
         !state.read.children[studentId]?.leaves.rows.some(row => row.id === id && row.status === 'รออนุมัติ')) return;
     const ownEpoch = epoch, ownMutation = ++mutation;
     state.cancelBusyId = id; state.cancelError = ''; state.success = ''; notify();
@@ -2329,7 +2377,8 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     if (['home', 'notifications'].includes(route)) void loadNotifications({ quiet: true });
     if (!['home', 'child', 'childSection', 'calendar'].includes(route)) return;
     const isChild = route === 'child' || route === 'childSection';
-    const { id: studentId, section } = isChild ? childLocation(hash()) : { id: '', section: '' };
+    const { id: studentId, section } = isChild
+      ? childLocation(studentHubRedirect(state.children, hash()) || hash()) : { id: '', section: '' };
     if (isChild && !ownsChild(studentId)) return;
     const page = isChild ? 'child' : route;
     const scope = isChild ? `child/${studentId}${section ? `/${section}` : ''}` : page;
@@ -2344,11 +2393,11 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
   async function loadChildPage(id, section) {
     const route = routeFor(state, hash());
     if (route !== 'child' && route !== 'childSection') return;
-    const location = childLocation(hash());
+    const location = childLocation(studentHubRedirect(state.children, hash()) || hash());
     if (location.id !== id || location.section !== section || !ownsChild(id)) return;
     if (!section) return Promise.all([reads.loadProfile(id), reads.loadGradeSummary(id),
       reads.loadSubjectAttendance(id, { summary: true }), reads.loadDevelopment(id, { summary: true }), reads.loadTimetable(id),
-      reads.loadTransport(id), reads.loadFeeNotices(id)]);
+      ...(ownsGuardianChild(id) ? [reads.loadTransport(id), reads.loadFeeNotices(id)] : [])]);
     if (section === 'money') return Promise.all([reads.loadFeeNotices(id), reads.loadPaymentSlips()]);
     if (section === 'timetable') return reads.loadTimetable(id);
     if (section === 'transport') return reads.loadTransport(id);
@@ -2366,18 +2415,18 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
   }
   return { state, start, signIn, redeem, signOut, loadChildren, acceptSession, notify, submitLeave, cancelLeave,
     refreshOnReturn, loadChildPage, loadNotifications, readNotifications, checkPush, setPush,
-    beginLeave(id) { if (ownsChild(id) && state.leaveDraft?.studentId !== String(id)) { state.leaveDraft = newLeaveDraft(id); state.leaveError = ''; } },
+    beginLeave(id) { if (ownsGuardianChild(id) && state.leaveDraft?.studentId !== String(id)) { state.leaveDraft = newLeaveDraft(id); state.leaveError = ''; } },
     discardLeave() { resetLeave(); },
-    loadLeaves(id) { if (ownsChild(id)) return reads.loadLeaves(id); },
+    loadLeaves(id) { if (ownsGuardianChild(id)) return reads.loadLeaves(id); },
     retryProfile(id) { if (ownsChild(id)) return reads.loadProfile(id, { force: true }); },
     retryTimetable(id) { if (ownsChild(id)) return reads.loadTimetable(id, { force: true }); },
-    retryTransport(id) { if (ownsChild(id)) return reads.loadTransport(id, { force: true }); },
-    retryFeeNotices(id) { if (ownsChild(id)) return reads.loadFeeNotices(id, { force: true }); },
+    retryTransport(id) { if (ownsGuardianChild(id)) return reads.loadTransport(id, { force: true }); },
+    retryFeeNotices(id) { if (ownsGuardianChild(id)) return reads.loadFeeNotices(id, { force: true }); },
     loadSlipBalances(id) {
-      if (ownsChild(id)) return Promise.all(state.children.filter(child => String(child.student_id) !== id)
+      if (ownsGuardianChild(id)) return Promise.all(state.children.filter(child => String(child.student_id) !== id)
         .map(child => reads.loadFeeNotices(child.student_id)));
     },
-    retryPaymentSlips(id) { if (ownsChild(id)) return reads.loadPaymentSlips({ force: true }); },
+    retryPaymentSlips(id) { if (ownsGuardianChild(id)) return reads.loadPaymentSlips({ force: true }); },
     slipToast(message) {
       clearResumeNotice(); state.success = ''; state.resumeNotice = message;
       noticeTimer = setTimer(() => { state.resumeNotice = ''; notify(); }, 5000);
@@ -2442,13 +2491,39 @@ function busyIcon() { return `<span class="busy-icon">${icon('hourglass')}</span
 const googleIcon = `<svg viewBox="0 0 48 48" width="20" height="20" aria-hidden="true"><path fill="var(--google-red)" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="var(--google-blue)" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="var(--google-yellow)" d="M10.53 28.59A14.4 14.4 0 0 1 9.75 24c0-1.59.27-3.13.76-4.59l-7.98-6.19A23.87 23.87 0 0 0 0 24c0 3.87.93 7.53 2.56 10.78l7.97-6.19z"/><path fill="var(--google-green)" d="M24 48c6.48 0 11.93-2.13 15.91-5.8l-7.73-6c-2.15 1.45-4.92 2.3-8.18 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>`;
 
 export function firstName(name, kind = 'child') {
-  const prefix = kind === 'guardian' ? /^(?:นางสาว|นาย|นาง)\s*/ : /^(?:เด็กชาย|เด็กหญิง|ด\.\s*ช\.|ด\.\s*ญ\.)\s*/;
-  return String(name ?? '').trim().replace(prefix, '').trim().split(/\s+/)[0] || '';
+  const adultPrefix = /^(?:นางสาว|นาย|นาง)\s*/;
+  const childPrefix = /^(?:เด็กชาย|เด็กหญิง|ด\.\s*ช\.|ด\.\s*ญ\.)\s*/;
+  let text = String(name ?? '').trim();
+  if (kind === 'guardian' || kind === 'student') text = text.replace(adultPrefix, '');
+  if (kind !== 'guardian') text = text.replace(childPrefix, '');
+  return text.trim().split(/\s+/)[0] || '';
 }
 
-export function guardianGreeting(children) {
+const accountPhrases = {
+  greeting: ['สวัสดี ผู้ปกครอง', 'สวัสดี นักเรียน'],
+  tab: ['ลูก', 'ของฉัน'],
+  hub: ['ลูกของคุณ', 'ข้อมูลของฉัน'],
+  chooseHub: ['เลือกแฟ้มลูก', 'เลือกแฟ้มของฉัน'],
+  openHub: ['เปิดแฟ้มลูก', 'เปิดแฟ้มของฉัน'],
+  backToHub: ['แฟ้มลูก', 'แฟ้มของฉัน'],
+  viewInfo: ['ดูข้อมูลลูก', 'ดูข้อมูล'],
+  missing: ['ไม่พบข้อมูลลูก', 'ไม่พบข้อมูลของฉัน'],
+  linked: ['ลูกที่ผูกกับบัญชี', 'ข้อมูลของฉัน'],
+  feedName: ['ลูกของฉัน', 'นักเรียน'],
+  feedEmpty: ['เมื่อครูเช็คชื่อหรือมีรายการชำระ จะขึ้นที่นี่', 'เมื่อครูเช็คชื่อ จะขึ้นที่นี่'],
+  partialHoliday: ['ไม่มีรายการเช็คชื่อของลูกบางคนในวันหยุด', 'ไม่มีรายการเช็คชื่อบางรายการในวันหยุด'],
+  pushOff: ['รับแจ้งเตือนเมื่อลูกขาดเรียน ผลใบลา และใบแจ้งค่าธรรมเนียม', 'รับแจ้งเตือนเมื่อประกาศผลการเรียน และเมื่อขาดเรียนใกล้เกณฑ์ มส.'],
+  install: ['เพื่อรับแจ้งเตือนเมื่อลูกขาดเรียน', 'เพื่อรับแจ้งเตือนผลการเรียน'],
+};
+function accountCopy(student, key) { return accountPhrases[key][student ? 1 : 0]; }
+
+export function guardianGreeting(children, student = false) {
+  if (student) {
+    const name = firstName(children[0]?.nickname) || firstName(children[0]?.name, 'student');
+    return name ? `สวัสดี ${name}` : accountCopy(student, 'greeting');
+  }
   const name = firstName(children[0]?.guardian_name, 'guardian');
-  return name ? `สวัสดี คุณ${name}` : 'สวัสดี ผู้ปกครอง';
+  return name ? `สวัสดี คุณ${name}` : accountCopy(student, 'greeting');
 }
 
 export function childInitials(name) {
@@ -2473,27 +2548,27 @@ export function thaiToday(date = new Date()) {
   return `${part('weekday').replace(/^วัน/, '')} ${part('day')} ${part('month')} ${part('year')}`;
 }
 
-export function bottomNavigation(route, childId) {
+export function bottomNavigation(route, childId, student = false) {
   const active = ['childSection', 'leave'].includes(route) ? 'child' : route;
-  return [['home', '#home', 'วันนี้', 'home'], ['child', childHref(childId), 'ลูก', 'backpack'],
+  return [['home', '#home', 'วันนี้', 'home'], ['child', childHref(childId), accountCopy(student, 'tab'), 'backpack'],
     ['calendar', '#calendar', 'ปฏิทิน', 'calendar'], ['account', '#account', 'บัญชี', 'account']]
     .map(([page, href, label, symbol]) => `<a href="${href}"${page === active ? ' aria-current="page"' : ''}><span class="nav-icon">${icon(symbol)}</span><span>${label}</span></a>`).join('');
 }
 
-export function childMarkup(child, index = 0) {
+export function childMarkup(child, index = 0, student = false) {
   return `<li class="child-card"><a class="child-card-link" href="#child/${encodeURIComponent(child.student_id)}"><div class="child-who"><span class="avatar tone-${childTone(index)}" aria-hidden="true">${escapeHtml(childInitials(child.name))}</span>
     <div class="child-info"><h2>${escapeHtml(child.name)}</h2><span class="grade-chip">${escapeHtml(classLabel(child))}</span>
-    <p class="relation">คุณเป็น ${escapeHtml(child.relation)}</p></div></div>
-    ${child.status && child.status !== 'กำลังศึกษา' ? `<p><span class="student-status">สถานะ: ${escapeHtml(child.status)}</span></p>` : ''}<span class="child-open">เปิดแฟ้มลูก ${icon('forward')}</span></a></li>`;
+    ${student ? '' : `<p class="relation">คุณเป็น ${escapeHtml(child.relation)}</p>`}</div></div>
+    ${child.status && child.status !== 'กำลังศึกษา' ? `<p><span class="student-status">สถานะ: ${escapeHtml(child.status)}</span></p>` : ''}<span class="child-open">${accountCopy(student, 'openHub')} ${icon('forward')}</span></a></li>`;
 }
 
 function childShortName(child, data) {
   return profileText(data?.profile.rows[0]?.nickname) || profileText(child.nickname) || firstName(child.name);
 }
-function childHubMarkup(child, s) {
+function childHubMarkup(child, s, student) {
   const id = String(child.student_id), data = s.read.children[id], profile = data?.profile.rows[0];
   const children = s.children, index = children.indexOf(child), teachers = homeroomTeachers(profile);
-  const childrenNav = children.length < 2 ? '' : `<nav class="hub-children" aria-label="เลือกแฟ้มลูก">${children.map(item => {
+  const childrenNav = children.length < 2 ? '' : `<nav class="hub-children" aria-label="${accountCopy(student, 'chooseHub')}">${children.map(item => {
     const record = s.read.children[item.student_id];
     const label = [childShortName(item, record), classLabel(record?.profile.rows[0] || item)].filter(Boolean).join(' · ');
     return `<a href="${childHref(item.student_id)}"${item === child ? ' aria-current="page"' : ''}>${escapeHtml(label)}</a>`;
@@ -2502,7 +2577,7 @@ function childHubMarkup(child, s) {
   const identity = [classLabel(profile || child), profile?.student_no && `เลขประจำตัว ${profile.student_no}`].filter(Boolean).join(' · ');
   const loading = !data || data.profile.loading;
   return `<section class="child-hub">
-    <header class="hub-header"><p>ลูกของคุณ</p>${childrenNav}</header>
+    <header class="hub-header"><p>${accountCopy(student, 'hub')}</p>${childrenNav}</header>
     <div class="hub-content">
       <div class="hub-id data-card"><div class="child-who"><span class="avatar tone-${childTone(index)}" aria-hidden="true">${escapeHtml(childInitials(name))}</span>
         <div class="child-info"><h1 tabindex="-1">${escapeHtml(name)}</h1>
@@ -2514,21 +2589,21 @@ function childHubMarkup(child, s) {
       </div>
       ${data?.profile.error ? `<div class="data-card hub-profile-error">${profileStatus(data.profile)}</div>` : ''}
       ${childTodayMarkup(data?.attendance, s.read)}
-      <h2>ดูข้อมูลลูก</h2><div class="child-tiles">${childTilesMarkup(child, data, s.read)}</div>
+      <h2>${accountCopy(student, 'viewInfo')}</h2><div class="child-tiles">${childTilesMarkup(child, data, s.read, undefined, student)}</div>
     </div></section>`;
 }
-function childSectionMarkup(child, title, data, subtitle = child.name) {
-  const name = childShortName(child, data);
+function childSectionMarkup(child, title, data, subtitle = child.name, student = false) {
+  const name = student ? '' : childShortName(child, data);
   return `<header class="child-section-header">
-    <a class="button child-section-back" href="${childHref(child.student_id)}">${icon('back')}${escapeHtml(name ? `แฟ้มของ${name}` : 'แฟ้มลูก')}</a>
+    <a class="button child-section-back" href="${childHref(child.student_id)}">${icon('back')}${escapeHtml(name ? `แฟ้มของ${name}` : accountCopy(student, 'backToHub'))}</a>
     <h1 tabindex="-1">${title}</h1><p>${escapeHtml(subtitle)}</p>
   </header>`;
 }
 
 const kindergartenSections = { profile: 'ข้อมูล', attendance: 'เวลาเรียน', development: 'พัฒนาการ', money: 'ค่าใช้จ่าย' };
-function kindergartenSectionNav(child, section) {
+function kindergartenSectionNav(child, section, student) {
   if (!isKindergarten(child) || !Object.hasOwn(kindergartenSections, section)) return '';
-  return `<nav class="kg-section-nav" aria-label="ดูข้อมูลลูก">${Object.entries(kindergartenSections).map(([key, label]) =>
+  return `<nav class="kg-section-nav" aria-label="${accountCopy(student, 'viewInfo')}">${Object.entries(kindergartenSections).filter(([key]) => !student || key !== 'money').map(([key, label]) =>
     `<a href="${childHref(child.student_id)}/${key}"${key === section ? ' aria-current="page"' : ''}>${label}</a>`
   ).join('')}</nav>`;
 }
@@ -2569,13 +2644,13 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     changed: render,
   });
   const { state } = controller;
-  function installBanner() {
+  function installBanner(student) {
     const kind = installKind({ userAgent: win.navigator.userAgent, platform: win.navigator.platform,
       maxTouchPoints: win.navigator.maxTouchPoints, standalone: standaloneQuery.matches || win.navigator.standalone === true,
       dismissed, prompt: deferredPrompt });
     if (!kind) return '';
     return `<aside class="install-banner" aria-label="แนะนำติดตั้งแอป">
-      <div class="install-heading"><span class="install-icon" aria-hidden="true">${icon('phone')}</span><div class="install-copy"><h2>เพิ่มลงหน้าจอหลัก</h2><p class="helper">เพื่อรับแจ้งเตือนเมื่อลูกขาดเรียน</p></div><button id="dismiss-install" class="button quiet install-dismiss" aria-label="ปิดคำแนะนำติดตั้งแอป">${icon('close')}</button></div>
+      <div class="install-heading"><span class="install-icon" aria-hidden="true">${icon('phone')}</span><div class="install-copy"><h2>เพิ่มลงหน้าจอหลัก</h2><p class="helper">${accountCopy(student, 'install')}</p></div><button id="dismiss-install" class="button quiet install-dismiss" aria-label="ปิดคำแนะนำติดตั้งแอป">${icon('close')}</button></div>
       ${kind === 'ios' ? iosInstallSteps() : `<button id="install-app" class="button primary full" ${installBusy ? 'disabled' : ''}>${installBusy ? `${busyIcon()}กำลังติดตั้ง…` : 'ติดตั้งแอป'}</button>`}
       <p class="field-error" role="alert">${escapeHtml(installError)}</p></aside>`;
   }
@@ -2860,6 +2935,11 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     });
   }
   function render(s, route) {
+    const student = isStudentAccount(s.children);
+    if (route === 'child') {
+      const target = studentHubRedirect(s.children, win.location.hash);
+      if (target) win.history.replaceState(null, '', target);
+    }
     const activeId = doc.activeElement?.id;
     const activeHeading = doc.activeElement?.tagName === 'H1';
     const activeHref = doc.activeElement?.closest('a')?.getAttribute('href');
@@ -2934,16 +3014,18 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     app.dataset.screen = route;
     const hasNav = !!s.session && s.children.length > 0;
     app.classList.toggle('with-nav', hasNav);
-    nav.hidden = !hasNav; nav.innerHTML = hasNav ? bottomNavigation(route, navChild.student_id) : '';
+    nav.hidden = !hasNav; nav.innerHTML = hasNav ? bottomNavigation(route, navChild.student_id, student) : '';
     doc.documentElement.classList.toggle('has-bottom-nav', hasNav);
     doc.getElementById('school-brand').hidden = !['loading', 'error'].includes(route);
     doc.getElementById('site-footer').hidden = !['loading', 'error'].includes(route);
     const showAccountBar = !!s.session && ['redeem', 'loading', 'error'].includes(route);
+    const inviteAccountMismatch = route === 'redeem' && Object.values(inviteAccountErrors).includes(s.redeemError);
+    const signOutButton = `<button id="sign-out" class="button signout" ${s.signoutBusy ? 'disabled' : ''}>${s.signoutBusy ? `${busyIcon()}กำลังออก…` : 'ออกจากระบบ'}</button>`;
     account.hidden = !showAccountBar;
     account.classList.toggle('redeem-topbar', route === 'redeem');
     account.innerHTML = showAccountBar ? `${route === 'redeem' && s.children.length ? `<a class="button back-button" href="#home" aria-label="ย้อนกลับไปหน้าแรก">${icon('back')}</a>` : ''}
-      <div class="account-info">${route === 'redeem' ? '<strong>เชื่อมกับลูกของคุณ</strong>' : '<small>บัญชีที่ใช้อยู่</small>'}<p class="account-email">${escapeHtml(s.session.user.email || 'ไม่พบอีเมลของบัญชี')}</p></div>
-      ${route !== 'redeem' || !s.children.length ? `<button id="sign-out" class="button signout" ${s.signoutBusy ? 'disabled' : ''}>${s.signoutBusy ? `${busyIcon()}กำลังออก…` : 'ออกจากระบบ'}</button>` : ''}` : '';
+      <div class="account-info">${route === 'redeem' ? (s.children.length ? '<strong>เชื่อมกับลูกของคุณ</strong>' : '<strong>เชื่อมบัญชีกับโรงเรียน</strong>') : '<small>บัญชีที่ใช้อยู่</small>'}<p class="account-email">${escapeHtml(s.session.user.email || 'ไม่พบอีเมลของบัญชี')}</p></div>
+      ${!inviteAccountMismatch && (route !== 'redeem' || !s.children.length) ? signOutButton : ''}` : '';
     account.querySelector('#sign-out')?.addEventListener('click', controller.signOut);
     if (focusRoute && route === 'leave') { s.success = ''; s.resumeNotice = ''; }
     success.classList.toggle('resume-toast', !!s.resumeNotice);
@@ -2963,22 +3045,23 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
         <p class="login-developer">ผู้พัฒนา: ผอ.อานนท์ ปัญจเมธีกุล · <a href="mailto:nonpatan@gmail.com">nonpatan@gmail.com</a></p></div></section>`;
       main.querySelector('#google-login').addEventListener('click', controller.signIn);
     } else if (route === 'loading') {
-      main.innerHTML = `<section class="panel"><h1 tabindex="-1">${busyIcon()}${s.signoutBusy ? 'กำลังออกจากระบบ…' : 'กำลังโหลดรายชื่อลูก…'}</h1><p class="muted" role="status">กรุณารอสักครู่</p></section>`;
+      main.innerHTML = `<section class="panel"><h1 tabindex="-1">${busyIcon()}${s.signoutBusy ? 'กำลังออกจากระบบ…' : 'กำลังโหลดข้อมูล…'}</h1><p class="muted" role="status">กรุณารอสักครู่</p></section>`;
     } else if (route === 'error') {
-      main.innerHTML = `<section class="panel"><h1 tabindex="-1">ยังเปิดรายชื่อลูกไม่ได้</h1><p class="notice error" role="alert">${escapeHtml(s.loadError)}</p><button id="retry-children" class="button primary full">ลองใหม่</button></section>`;
+      main.innerHTML = `<section class="panel"><h1 tabindex="-1">ยังเปิดข้อมูลไม่ได้</h1><p class="notice error" role="alert">${escapeHtml(s.loadError)}</p><button id="retry-children" class="button primary full">ลองใหม่</button></section>`;
       main.querySelector('#retry-children').addEventListener('click', controller.loadChildren);
     } else if (route === 'redeem') {
       doc.title = 'กรอกรหัสจากครูประจำชั้น — CRS MIS';
       const locked = s.lockedUntil > Date.now();
       main.innerHTML = `<div class="steps" role="img" aria-label="ขั้นที่ 2 จาก 3"><span></span><span></span><span class="step-next"></span></div>
         <section class="screen-page redeem-screen"><h1 tabindex="-1">กรอกรหัสจากครูประจำชั้น</h1>
-        <p class="muted redeem-intro">${s.children.length ? 'เพิ่มลูกอีกคนด้วยรหัสที่ได้รับจากครูประจำชั้น' : 'ขั้นที่ 2 จาก 3 · ใช้รหัสครั้งเดียว ก็เห็นข้อมูลลูกทุกวัน'}</p>
+        <p class="muted redeem-intro">${s.children.length ? 'เพิ่มลูกอีกคนด้วยรหัสที่ได้รับจากครูประจำชั้น' : 'ผู้ปกครองและนักเรียน ม. กรอกรหัสที่ได้จากครูประจำชั้น'}</p>
         <form id="invite-form"><div class="field invite-ticket"><label for="invite-code">รหัสเชิญ</label>
         <input id="invite-code" name="invite-code" type="text" inputmode="text" autocapitalize="characters" autocomplete="one-time-code" spellcheck="false" placeholder="ABCD-EF__" value="${escapeHtml(s.code)}" aria-describedby="invite-help invite-error" aria-invalid="${!!s.redeemError}" ${s.redeemBusy ? 'readonly' : ''}>
-        <p id="invite-help" class="helper">8 ตัว เช่น ABCD-EF23 · วางจาก LINE ได้เลย</p><p id="invite-error" class="field-error" role="alert">${escapeHtml(s.redeemError)}</p></div>
-        <p class="invite-tip">${icon('info')}<span>ยังไม่มีรหัส? ขอได้จากครูประจำชั้นของลูก รหัสใช้ได้ 7 วัน</span></p>
+        <p id="invite-help" class="helper">8 ตัว เช่น ABCD-EF23 · วางจาก LINE ได้เลย</p><p id="invite-error" class="field-error" role="alert">${escapeHtml(s.redeemError)}</p>${inviteAccountMismatch ? signOutButton : ''}</div>
+        <p class="invite-tip">${icon('info')}<span>ยังไม่มีรหัส? ขอได้จากครูประจำชั้น${s.children.length ? 'ของลูก' : ''} รหัสใช้ได้ 7 วัน</span></p>
         <div class="actions"><button id="redeem-code" class="button primary full" ${s.redeemBusy || locked || inviteCharacters(s.code).length !== 8 ? 'disabled' : ''}>${s.redeemBusy ? `${busyIcon()}กำลังตรวจรหัส…` : 'ยืนยันรหัส'}</button></div></form></section>`;
       const input = main.querySelector('#invite-code');
+      main.querySelector('#sign-out')?.addEventListener('click', controller.signOut);
       input.addEventListener('input', event => {
         let value = input.value;
         let cursor = inviteCharacters(value.slice(0, input.selectionStart)).length;
@@ -3001,30 +3084,32 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       });
     } else if (route === 'home') {
       doc.title = 'วันนี้ — CRS MIS';
-      const summary = homeSummary(filterChildren(s.children, selectedChildId), s.read);
+      const summary = homeSummary(filterChildren(s.children, selectedChildId), s.read, student);
       const feed = splitFeed(s.read.feed.rows, s.children, selectedChildId, s.read.today);
       const unread = unreadCount(s.inbox);
-      main.innerHTML = `<section><header class="home-header"><div class="home-heading"><div><p class="today-date">${escapeHtml(thaiToday())}</p><h1 tabindex="-1">${escapeHtml(guardianGreeting(s.children))}</h1></div>
+      main.innerHTML = `<section${student ? ' class="student-home"' : ''}><header class="home-header"><div class="home-heading"><div><p class="today-date">${escapeHtml(thaiToday())}</p><h1 tabindex="-1">${escapeHtml(guardianGreeting(s.children, student))}</h1></div>
         <a id="notification-bell" class="notification-bell" href="#notifications" aria-label="${s.inbox.loadedAt ? unreadLabel(unread) : 'แจ้งเตือน'}">${icon('bell')}${unread ? `<span aria-hidden="true">${unread > 9 ? '9+' : unread}</span>` : ''}</a></div></header>
-        <div class="child-filters" role="group" aria-label="กรองตามลูก"><button id="child-filter-all" class="filter-chip" aria-pressed="${selectedChildId === null}">ทุกคน</button>
-        ${s.children.map((child, index) => `<button id="child-filter-${index}" class="filter-chip" data-child-id="${escapeHtml(child.student_id)}" aria-label="ดูข้อมูลของ ${escapeHtml(child.name)}" aria-pressed="${String(child.student_id) === selectedChildId}">${escapeHtml(firstName(child.nickname || child.name) || 'ลูกของฉัน')}</button>`).join('')}</div>
-        <div class="home-content"><div class="summary-grid"><div aria-busy="${summary.attendanceBusy}"><h2>มาเรียนวันนี้</h2><strong>${summary.attendanceBusy ? busyIcon() : ''}${escapeHtml(summary.attendance)}</strong><p>${escapeHtml(summary.attendanceDetail)}</p></div><div aria-busy="${summary.savingsBusy}"><h2>เงินออมรวม</h2><strong>${summary.savingsBusy ? busyIcon() : ''}${escapeHtml(summary.savings)}</strong><p>ของลูกที่เลือก</p></div></div>
-        ${pushSettingsMarkup({ ...s.push, dismissed: pushDismissed }, true)}
-        <ul class="children" aria-label="ลูกที่ผูกกับบัญชี">${filterChildren(s.children, selectedChildId).map(child => childMarkup(child, s.children.indexOf(child))).join('')}</ul>
+        ${student ? '' : `<div class="child-filters" role="group" aria-label="กรองตามลูก"><button id="child-filter-all" class="filter-chip" aria-pressed="${selectedChildId === null}">ทุกคน</button>
+        ${s.children.map((child, index) => `<button id="child-filter-${index}" class="filter-chip" data-child-id="${escapeHtml(child.student_id)}" aria-label="ดูข้อมูลของ ${escapeHtml(child.name)}" aria-pressed="${String(child.student_id) === selectedChildId}">${escapeHtml(firstName(child.nickname || child.name) || 'ลูกของฉัน')}</button>`).join('')}</div>`}
+        <div class="home-content"><div class="summary-grid${student ? ' summary-grid-single' : ''}"><div aria-busy="${summary.attendanceBusy}"><h2>มาเรียนวันนี้</h2><strong>${summary.attendanceBusy ? busyIcon() : ''}${escapeHtml(summary.attendance)}</strong>${summary.attendanceDetail ? `<p>${escapeHtml(summary.attendanceDetail)}</p>` : ''}</div>${student ? '' : `<div aria-busy="${summary.savingsBusy}"><h2>เงินออมรวม</h2><strong>${summary.savingsBusy ? busyIcon() : ''}${escapeHtml(summary.savings)}</strong><p>ของลูกที่เลือก</p></div>`}</div>
+        ${pushSettingsMarkup({ ...s.push, dismissed: pushDismissed }, true, student)}
+        <ul class="children" aria-label="${accountCopy(student, 'linked')}">${filterChildren(s.children, selectedChildId).map(child => childMarkup(child, s.children.indexOf(child), student)).join('')}</ul>
         ${summary.attendance === 'ยังแสดงข้อมูลไม่ได้' || summary.savings === 'ยังแสดงยอดไม่ได้' ? '<button class="button quiet retry-data">ลองโหลดข้อมูลใหม่</button>' : ''}
-        <section class="activity-feed" aria-labelledby="today-title" aria-busy="${s.read.feed.loading}"><h2 id="today-title">วันนี้</h2><ol id="today-feed" class="feed-list">${feedMarkup(feed.today, s.children, s.read.today)}</ol>
-        ${resourceMarkup(s.read.feed) || (!feed.today.length ? `<div class="feed-empty"><span class="empty-icon">${icon('activity')}</span><h3>ยังไม่มีความเคลื่อนไหว</h3><p>เมื่อครูเช็คชื่อหรือมีรายการชำระ จะขึ้นที่นี่</p></div>` : '')}
-        <h2 id="earlier-title">ก่อนหน้านี้</h2><ol id="earlier-feed" class="feed-list" aria-labelledby="earlier-title">${feedMarkup(feed.earlier, s.children, s.read.today)}</ol>${!s.read.feed.loading && !s.read.feed.error && !feed.earlier.length ? '<p class="earlier-empty">ยังไม่มีความเคลื่อนไหวก่อนหน้านี้</p>' : ''}</section>
-        <a class="button add-child full" href="#redeem"><span class="add-icon">${icon('plus')}</span>เพิ่มลูกอีกคน</a>${installBanner()}</div></section>`;
+        <section class="activity-feed" aria-labelledby="today-title" aria-busy="${s.read.feed.loading}"><h2 id="today-title">วันนี้</h2><ol id="today-feed" class="feed-list">${feedMarkup(feed.today, s.children, s.read.today, student)}</ol>
+        ${resourceMarkup(s.read.feed) || (!feed.today.length ? `<div class="feed-empty"><span class="empty-icon">${icon('activity')}</span><h3>ยังไม่มีความเคลื่อนไหว</h3><p>${accountCopy(student, 'feedEmpty')}</p></div>` : '')}
+        <h2 id="earlier-title">ก่อนหน้านี้</h2><ol id="earlier-feed" class="feed-list" aria-labelledby="earlier-title">${feedMarkup(feed.earlier, s.children, s.read.today, student)}</ol>${!s.read.feed.loading && !s.read.feed.error && !feed.earlier.length ? '<p class="earlier-empty">ยังไม่มีความเคลื่อนไหวก่อนหน้านี้</p>' : ''}</section>
+        ${student ? '' : `<a class="button add-child full" href="#redeem"><span class="add-icon">${icon('plus')}</span>เพิ่มลูกอีกคน</a>`}${installBanner(student)}</div></section>`;
       bindPush(true);
       main.querySelectorAll('.filter-chip').forEach(button => button.addEventListener('click', () => {
         selectedChildId = button.dataset.childId ?? null; controller.notify();
       }));
-      main.querySelector('.child-filters').scrollLeft = returningHome ? homeFilterScroll : filterScroll;
+      const filters = main.querySelector('.child-filters');
+      if (filters) filters.scrollLeft = returningHome ? homeFilterScroll : filterScroll;
+      const installFocus = student ? '.child-card-link' : 'a[href="#redeem"]';
       main.querySelector('#dismiss-install')?.addEventListener('click', () => {
         dismissed = true;
         try { win.localStorage.setItem(INSTALL_DISMISSED_KEY, '1'); } catch { /* In-memory still works. */ }
-        controller.notify(); main.querySelector('a[href="#redeem"]')?.focus();
+        controller.notify(); main.querySelector(installFocus)?.focus();
       });
       main.querySelector('#install-app')?.addEventListener('click', async () => {
         if (!deferredPrompt || installBusy) return;
@@ -3032,11 +3117,12 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
         installBusy = true; installError = ''; controller.notify();
         try { await prompt.prompt(); await prompt.userChoice; deferredPrompt = null; }
         catch { installError = 'ยังติดตั้งไม่สำเร็จ โปรดลองอีกครั้ง'; }
-        finally { installBusy = false; controller.notify(); main.querySelector('a[href="#redeem"]')?.focus(); }
+        finally { installBusy = false; controller.notify(); main.querySelector(installFocus)?.focus(); }
       });
     } else if (isChildRoute && !child) {
-      doc.title = 'ไม่พบข้อมูลลูก — CRS MIS';
-      main.innerHTML = '<section class="screen-page"><h1 tabindex="-1">ไม่พบข้อมูลลูก</h1><p class="muted">บัญชีนี้ยังไม่ได้ผูกกับนักเรียนที่ระบุ</p><a class="button secondary" href="#home">กลับหน้าวันนี้</a></section>';
+      const title = accountCopy(student, 'missing');
+      doc.title = `${title} — CRS MIS`;
+      main.innerHTML = `<section class="screen-page"><h1 tabindex="-1">${title}</h1><p class="muted">บัญชีนี้ยังไม่ได้ผูกกับนักเรียนที่ระบุ</p><a class="button secondary" href="#home">กลับหน้าวันนี้</a></section>`;
     } else if (route === 'child' || route === 'childSection') {
       const data = s.read.children[id];
       if (detailChildId !== id) { detailChildId = id; detailMonth = s.read.today.slice(0, 7); expandedSavings = false; }
@@ -3045,7 +3131,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       const title = section ? `${sectionTitle} · ${child.name}` : child.name;
       doc.title = `${title} — CRS MIS`;
       if (!section) {
-        main.innerHTML = childHubMarkup(child, s);
+        main.innerHTML = childHubMarkup(child, s, student);
       } else {
         let content, subtitle;
         if (section === 'attendance') {
@@ -3054,7 +3140,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
           content = `${attendanceTermChips(terms, term)}${attendanceSummaryMarkup(data?.attendance, s.read, term)}
             ${data && !data.attendance.loading && !data.attendance.error
               ? `<section class="data-card"><h2>ปฏิทินการมาเรียน</h2>${attendanceMarkup(data.attendance.rows, detailMonth, s.read.today, s.read.schoolDays)}</section>` : ''}
-            <section class="data-card" aria-busy="${!data || data.leaves.loading || !!s.cancelBusyId}"><h2 id="leave-heading" tabindex="-1">ใบลา</h2><a class="button primary full" href="#leave/${encodeURIComponent(id)}">ยื่นใบลา</a>${leaveListMarkup(data?.leaves, s.cancelBusyId)}<p class="field-error" role="alert">${escapeHtml(s.cancelError)}</p><button type="button" id="reload-leaves" class="button secondary">โหลดรายการใบลาอีกครั้ง</button></section>
+            ${student ? '' : `<section class="data-card" aria-busy="${!data || data.leaves.loading || !!s.cancelBusyId}"><h2 id="leave-heading" tabindex="-1">ใบลา</h2><a class="button primary full" href="#leave/${encodeURIComponent(id)}">ยื่นใบลา</a>${leaveListMarkup(data?.leaves, s.cancelBusyId)}<p class="field-error" role="alert">${escapeHtml(s.cancelError)}</p><button type="button" id="reload-leaves" class="button secondary">โหลดรายการใบลาอีกครั้ง</button></section>`}
             ${subjectAttendanceMarkup(child, term, data)}`;
         } else if (section === 'grades') {
           const grades = data?.grades;
@@ -3079,7 +3165,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
         } else {
           content = profileMarkup(data?.profile);
         }
-        main.innerHTML = `<section class="child-section">${childSectionMarkup(child, sectionTitle, data, subtitle)}<div class="child-section-content">${kindergartenSectionNav(child, section)}${content}</div></section>`;
+        main.innerHTML = `<section class="child-section">${childSectionMarkup(child, sectionTitle, data, subtitle, student)}<div class="child-section-content">${kindergartenSectionNav(child, section, student)}${content}</div></section>`;
       }
       if (data && ['', 'profile', 'grades', 'attendance', 'development', 'timetable', 'transport', 'money'].includes(section)) {
         void Promise.resolve().then(() => controller.loadChildPage(id, section));
@@ -3189,9 +3275,9 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     } else if (route === 'account') {
       doc.title = 'บัญชี — CRS MIS';
       main.innerHTML = `<section class="screen-page account-screen"><p class="eyebrow">CRS MIS</p><h1 tabindex="-1">บัญชี</h1>
-        <div class="account-card"><span class="account-avatar">${icon('account')}</span><div><h2>บัญชีที่ใช้อยู่</h2><p class="account-email">${escapeHtml(s.session.user.email || 'ไม่พบอีเมลของบัญชี')}</p></div></div>
-        <h2 class="section-title">ลูกที่ผูกกับบัญชี</h2><ul class="linked-children">${s.children.map((child, index) => `<li><span class="avatar tone-${childTone(index)}" aria-hidden="true">${escapeHtml(childInitials(child.name))}</span><div><strong>${escapeHtml(child.name)}</strong><p>คุณเป็น ${escapeHtml(child.relation)}</p></div></li>`).join('')}</ul>
-        ${pushSettingsMarkup(s.push)}
+        <div class="account-card"><span class="account-avatar">${icon('account')}</span><div><h2>บัญชีที่ใช้อยู่</h2><p class="account-email">${escapeHtml(s.session.user.email || 'ไม่พบอีเมลของบัญชี')}</p>${student ? '<p class="helper">บัญชีนักเรียน</p>' : ''}</div></div>
+        <h2 class="section-title">${accountCopy(student, 'linked')}</h2><ul class="linked-children">${s.children.map((child, index) => `<li><span class="avatar tone-${childTone(index)}" aria-hidden="true">${escapeHtml(childInitials(child.name))}</span><div><strong>${escapeHtml(child.name)}</strong>${student ? '' : `<p>คุณเป็น ${escapeHtml(child.relation)}</p>`}</div></li>`).join('')}</ul>
+        ${pushSettingsMarkup(s.push, false, student)}
         <a class="privacy-link" href="./privacy.html">นโยบายความเป็นส่วนตัว</a>
         <div class="signout-section"><button id="sign-out" class="button signout full" ${s.signoutBusy ? 'disabled' : ''}>${s.signoutBusy ? `${busyIcon()}กำลังออก…` : 'ออกจากระบบ'}</button></div></section>`;
       main.querySelector('#sign-out').addEventListener('click', controller.signOut);
