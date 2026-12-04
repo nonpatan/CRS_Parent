@@ -485,9 +485,11 @@ a.child-tile:active, .hub-children a:active { opacity: .78; }
 .attendance-terms { margin-bottom: 0; }
 .subject-attendance-hint { margin: 4px 0 12px; }
 .subject-attendance-list { list-style: none; margin: 0; padding: 0; font-variant-numeric: tabular-nums; }
-.subject-attendance-list li { min-width: 0; overflow-wrap: anywhere; padding-block: 12px; border-top: 1px solid var(--line); }
-.subject-attendance-list li:last-child { padding-bottom: 0; }
-.subject-attendance-list li p { margin: 4px 0 0; }
+.subject-attendance-list > li { min-width: 0; overflow-wrap: anywhere; padding-block: 12px; border-top: 1px solid var(--line); }
+.subject-attendance-list > li:last-child { padding-bottom: 0; }
+.subject-attendance-list > li p { margin: 4px 0 0; }
+.subject-attendance-members { padding-inline-start: 1.25em; }
+.subject-attendance-members li + li { margin-top: 4px; }
 .subject-attendance-header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
 .subject-attendance-header h3 { flex: 1 1 9rem; min-width: 0; margin: 0; font-size: 1rem; }
 .subject-attendance-header strong { font-size: 1.25rem; color: var(--ink); }

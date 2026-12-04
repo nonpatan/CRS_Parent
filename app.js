@@ -243,16 +243,44 @@ function subjectAttendanceResults(data, studentId, module) {
       ![MS_WARN_PERCENT_SECONDARY, MS_MAKEUP_RATIO, MS_RETAKE_RATIO].every(value => Number.isFinite(value) && value > 0)) {
     throw Error('Invalid attendance module');
   }
-  const subjects = data.subjects.map(({ id, code, name, total_periods }) => {
+  function subjectData({ id, total_periods }) {
     const sessions = data.sessions.filter(row => row.subject_id === id).map(({ periods_covered, status }) => ({
       periods_covered, attendance_records: status ? [{ student_id: studentId, status }] : [],
     }));
     const makeupHours = data.makeup.filter(row => row.subject_id === id).map(({ periods }) => ({ student_id: studentId, periods }));
-    const risk = computeAttendanceRisk(studentId, [{ subject: { total_periods }, sessions, makeupHours }], {});
-    const empty = !(Number(total_periods) > 0) ? 'ยังไม่ได้ตั้งจำนวนคาบ' : !sessions.length ? 'ยังไม่มีการเช็คชื่อ' : '';
-    return { code, name, totalPeriods: total_periods, empty, level: empty ? null : risk.level,
+    return { subject: { total_periods }, sessions, makeupHours };
+  }
+  function result({ code, name }, risk, totalPeriods, hasSessions) {
+    const empty = !(Number(totalPeriods) > 0) ? 'ยังไม่ได้ตั้งจำนวนคาบ' : !hasSessions ? 'ยังไม่มีการเช็คชื่อ' : '';
+    return { code, name, totalPeriods, empty, level: empty ? null : risk.level,
       percent: risk.percent, rawMissed: risk.rawMissed, netMissed: risk.netMissed, makeupTotal: risk.makeupTotal };
+  }
+
+  const integrations = data.integrations ?? [];
+  const groupedIds = new Set(integrations.flatMap(({ id, member_ids }) => [id, ...member_ids]));
+  const subjects = data.subjects.filter(({ id }) => !groupedIds.has(id)).map(subject => {
+    const input = subjectData(subject);
+    const risk = computeAttendanceRisk(studentId, [input], {});
+    return result(subject, risk, subject.total_periods, input.sessions.length > 0);
   });
+
+  if (integrations.length) {
+    const enrolled = new Set(data.subjects.map(({ id }) => id));
+    const allSubjects = new Map([...(data.extra_subjects ?? []), ...data.subjects].map(subject => [subject.id, subject]));
+    for (const integration of integrations) {
+      const members = integration.member_ids.map(id => allSubjects.get(id));
+      const inputs = members.map(subjectData);
+      // รวมฐานทุกวิชาย่อย ส่วนรายละเอียดแสดงเฉพาะวิชาที่ลงทะเบียน
+      const risk = computeAttendanceRisk(studentId, inputs, {});
+      const row = result(integration, risk, risk.totalBase, inputs.some(input => input.sessions.length > 0));
+      row.members = members.flatMap(({ id, name }, index) => {
+        if (!enrolled.has(id)) return [];
+        const { totalBase, netMissed, makeupTotal } = computeAttendanceRisk(studentId, [inputs[index]], {});
+        return [{ name, totalBase, netMissed, makeupTotal }];
+      });
+      subjects.push(row);
+    }
+  }
   subjects.sort((a, b) => (attendanceRiskOrder[a.level] ?? 3) - (attendanceRiskOrder[b.level] ?? 3) ||
     String(a.code ?? '').localeCompare(String(b.code ?? ''), 'th'));
   return { subjects, warn: MS_WARN_PERCENT_SECONDARY, makeup: MS_MAKEUP_RATIO * 100, retake: MS_RETAKE_RATIO * 100 };
@@ -1264,7 +1292,12 @@ export function subjectAttendanceMarkup(child, term, data) {
           ${subject.empty ? `<p class="helper">${subject.empty}</p>` : `
             <div class="subject-meter ${tone}" aria-hidden="true" style="--meter-fill:${Math.min(100, subject.percent / makeup * 100)}%;--meter-warn:${warn / makeup * 100}%"><span></span></div>
             <p class="helper">${countLabel} ${missed} คาบ จาก ${escapeHtml(subject.totalPeriods)} คาบ${subject.makeupTotal ? ` · ชดเชยแล้ว ${subject.makeupTotal} คาบ` : ''}</p>
-            ${tone ? `<p class="subject-risk ${tone}">${labels[subject.level]}</p>` : ''}`}</li>`;
+            ${tone ? `<p class="subject-risk ${tone}">${labels[subject.level]}</p>` : ''}`}
+          ${subject.members?.length ? `<ul class="subject-attendance-members helper">${subject.members.map(member =>
+            `<li>${escapeHtml(member.name)} · ${member.totalBase > 0
+              ? `ขาด ${member.netMissed} คาบ จาก ${member.totalBase} คาบ${member.makeupTotal > 0 ? ` · ชดเชยแล้ว ${member.makeupTotal} คาบ` : ''}`
+              : 'ยังไม่ได้ตั้งจำนวนคาบ'}</li>`
+          ).join('')}</ul>` : ''}</li>`;
       }).join('')}</ul>`;
   }
   return `<section class="data-card subject-attendance" aria-labelledby="subject-attendance-heading"><h2 id="subject-attendance-heading" tabindex="-1">เวลาเรียนรายวิชา</h2>${content}</section>`;
