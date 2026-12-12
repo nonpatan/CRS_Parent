@@ -2143,6 +2143,7 @@ const notificationIcons = new Map([
   ['ขาดเรียน', 'alert'], ['มาสาย', 'clock'], ['ผลใบลา', 'check'],
   ['ใบแจ้งค่าธรรมเนียม', 'receipt'], ['ยกเลิกใบแจ้ง', 'close'], ['ประกาศผล', 'book'], ['เกินเกณฑ์มส', 'alert'],
   ['ผลสลิป', 'receipt'],
+  ['ผลงาน', 'award'],
 ]);
 
 export function unreadLabel(count) { return `แจ้งเตือน ยังไม่อ่าน ${count} รายการ`; }
