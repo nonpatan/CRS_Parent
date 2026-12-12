@@ -32,6 +32,7 @@ const childSections = {
   money: 'เงินออม · การชำระ',
   profile: 'ข้อมูลประจำตัว',
   transport: 'รถรับส่ง',
+  awards: 'ผลงาน · รางวัล',
 };
 
 function childLocation(hash) {
@@ -347,6 +348,7 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
         timetable: { loading: true, pending: false, date: '', error: '', result: undefined },
         transport: { loading: true, pending: false, error: '', result: undefined },
         feeNotices: { loading: true, pending: false, error: '', result: undefined },
+        awards: { rows: null, pending: false, error: '' },
         attendanceView: { secondary: isSecondary(child), selected: '', entries: new Map() },
         grades: hasAcademicReports(child) ? { primary: isPrimary(child), started: false, terms: resource(),
           selected: '', entries: new Map() } : null,
@@ -426,6 +428,7 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
       if (savings) jobs.push(fetchRows(target.savings, 'child_savings', args));
       if (guardianFinance && page !== 'home') jobs.push(fetchRows(target.payments, 'child_payments', { ...args, p_limit: 50 }));
       if (quiet && page === 'child') {
+        if (section === 'awards') jobs.push(loadAwards(child.student_id, { quiet: true }));
         if (timetable) jobs.push(loadTimetable(child.student_id, { quiet: true }));
         if (guardian && (!section || section === 'transport')) jobs.push(loadTransport(child.student_id, { quiet: true }));
         if (guardianFinance) jobs.push(loadFeeNotices(child.student_id, { quiet: true }));
@@ -517,6 +520,32 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
       if (current()) {
         profile.loading = false; profile.refreshing = false;
         state.loadedAt[`child/${studentId}/profile`] = now().getTime();
+        changed();
+      }
+    }
+  }
+  async function loadAwards(studentId, { force = false, quiet = false } = {}) {
+    const entry = state.children[studentId]?.awards;
+    if (!entry || entry.pending || (!force && !quiet && (entry.rows !== null || entry.error))) return;
+    const ownVersion = version;
+    entry.pending = true;
+    if (!quiet) { entry.error = ''; changed(); }
+    try {
+      const { data, error } = await sb.rpc('child_awards', { p_student_id: studentId });
+      if (version !== ownVersion) return;
+      if (error || !Array.isArray(data) || data.some(row => !row || !validSchoolDate(row.comp_date) ||
+          row.year == null || typeof row.activity_name !== 'string')) throw new Error('Invalid awards');
+      entry.rows = data.map(({ year, comp_date, activity_name, event_name, level, medal, rank_no, score, is_representative, coaches }) => ({
+        year: String(year), comp_date, activity_name, event_name, level, medal, rank_no, score, is_representative,
+        coaches: Array.isArray(coaches) ? coaches.filter(name => typeof name === 'string' && name.trim()) : [],
+      }));
+      entry.error = '';
+    } catch {
+      if (version === ownVersion && (!quiet || entry.rows === null)) entry.error = awardsError;
+    } finally {
+      if (version === ownVersion) {
+        entry.pending = false;
+        state.loadedAt[`child/${studentId}/awards`] = now().getTime();
         changed();
       }
     }
@@ -896,7 +925,7 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
       }
     }
   }
-  return { state, load, reset, loadLeaves, loadProfile, loadTimetable, loadTransport, loadFeeNotices, loadPaymentSlips, loadSubjectAttendance, loadGrades: loadGradeTerms,
+  return { state, load, reset, loadLeaves, loadProfile, loadAwards, loadTimetable, loadTransport, loadFeeNotices, loadPaymentSlips, loadSubjectAttendance, loadGrades: loadGradeTerms,
     loadGradeSummary, selectGradeTerm, loadDevelopment };
 }
 
@@ -1929,6 +1958,62 @@ function moneyTile(data, read, href, student) {
     extra: feeNoticesTileWarning(data?.feeNotices),
   });
 }
+const awardsError = 'โหลดผลงานและรางวัลไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองใหม่';
+const awardsEmpty = 'ยังไม่มีผลงานในระบบ';
+
+// ใช้ป้ายผลเดียวกับ CRS MIS ฝั่งครู
+export function competitionResultLabel(row) {
+  const medal = ['ทอง', 'เงิน', 'ทองแดง', 'เข้าร่วม'].includes(row.medal)
+    ? (row.medal === 'เข้าร่วม' ? row.medal : `เหรียญ${row.medal}`) : '';
+  const rank = Number(row.rank_no);
+  const namedRanks = ['', 'ชนะเลิศ', 'รองชนะเลิศอันดับ 1', 'รองชนะเลิศอันดับ 2'];
+  const rankLabel = Number.isInteger(rank) && rank > 0 ? namedRanks[rank] || `ลำดับที่ ${rank}` : '';
+  return [medal, rankLabel].filter(Boolean).join(' · ');
+}
+
+function compareAwardDates(a, b) {
+  return b.comp_date.localeCompare(a.comp_date) || a.activity_name.localeCompare(b.activity_name, 'th');
+}
+
+function awardsTile(entry, year, href) {
+  const rows = entry?.rows;
+  let detail = 'ดูผลงานและรางวัล', value;
+  if (rows?.length) {
+    const latest = rows.reduce((a, b) => compareAwardDates(a, b) <= 0 ? a : b);
+    if (year) value = `${rows.filter(row => row.year === String(year)).length} รายการ`;
+    detail = [competitionResultLabel(latest), latest.activity_name].filter(Boolean).join(' · ');
+  } else if (rows) detail = awardsEmpty;
+  return childTile(childSections.awards, 'award', { href, value, detail });
+}
+
+export function awardsMarkup(entry, student = false) {
+  if (entry?.error) return `<section class="data-card"><p class="field-error" role="alert">${awardsError}</p>
+    <button id="retry-awards" class="button quiet" type="button">ลองใหม่</button></section>`;
+  if (!entry?.rows) return `<section class="data-card"><p class="muted" role="status">${busyIcon()}กำลังโหลดผลงานและรางวัล…</p></section>`;
+  const groups = new Map();
+  for (const row of [...entry.rows].sort(compareAwardDates)) {
+    if (!groups.has(row.year)) groups.set(row.year, []);
+    groups.get(row.year).push(row);
+  }
+  const content = [...groups.entries()].sort(([a], [b]) => b.localeCompare(a, 'th', { numeric: true })).map(([year, rows]) =>
+    `<section class="awards-year"><h2>ปีการศึกษา ${escapeHtml(year)}</h2>${rows.map(row => {
+      const result = competitionResultLabel(row);
+      const metadata = [row.level && `ระดับ${row.level}`, thaiDate(row.comp_date)].filter(Boolean).join(' · ');
+      return `<article class="data-card award-card">
+        ${result ? `<p class="award-result">${escapeHtml(result)}</p>` : ''}
+        <h3>${escapeHtml(row.activity_name)}</h3>
+        <p>${escapeHtml(row.event_name)}</p>
+        <p class="muted">${escapeHtml(metadata)}</p>
+        ${row.coaches?.length ? `<p class="muted">ครูผู้ฝึกสอน: ${escapeHtml(row.coaches.join(' · '))}</p>` : ''}
+        ${row.is_representative ? '<p class="award-representative">ได้เป็นตัวแทนไปแข่งระดับถัดไป</p>' : ''}
+        ${row.score != null ? `<p class="award-score">คะแนน ${escapeHtml(row.score)}</p>` : ''}
+      </article>`;
+    }).join('')}</section>`).join('');
+  return (content || `<section class="data-card award-card"><h2>${awardsEmpty}</h2>
+    <p class="muted">${student ? 'ถ้าเคยได้รางวัลแต่ไม่ขึ้น' : 'ถ้าลูกเคยได้รางวัลแต่ไม่ขึ้น'} ติดต่อครูผู้ฝึกสอนหรือฝ่ายวิชาการ</p></section>`) +
+    '<p class="helper awards-footer">แสดงเฉพาะผลงานที่ฝ่ายวิชาการตรวจแล้ว</p>';
+}
+
 export function childTilesMarkup(child, data, read, now = new Date(), student = false) {
   const currentTerm = attendanceTerms(read.schoolDays, read.today).at(-1);
   const link = childHref(child.student_id), stats = attendanceStats(data?.attendance, read, currentTerm);
@@ -1950,7 +2035,8 @@ export function childTilesMarkup(child, data, read, now = new Date(), student = 
         : hasHealth ? 'ดูข้อมูลสุขภาพ' : studentNo ? `เลขประจำตัว ${studentNo}` : 'ดูข้อมูลประจำตัว',
   }) + (student ? '' : childTile('ยื่นใบลา', 'receipt', { href: `#leave/${encodeURIComponent(child.student_id)}`, detail: 'แจ้งลาป่วย/ลากิจ' })) +
     developmentTile(child, data?.development, link) + timetableTile(data?.timetable, link + '/timetable', now) +
-    (student ? '' : transportTile(data?.transport, link + '/transport'));
+    (student ? '' : transportTile(data?.transport, link + '/transport')) +
+    awardsTile(data?.awards, read.schoolDays?.year, link + '/awards');
 }
 export function savingsMarkup(data, money, expanded = false, moneyLoading = false) {
   const unavailable = resourceMarkup(data);
@@ -2415,6 +2501,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     if (section === 'transport') return reads.loadTransport(id);
     if (section === 'attendance') return reads.loadSubjectAttendance(id);
     if (section === 'profile') return reads.loadProfile(id);
+    if (section === 'awards') return reads.loadAwards(id);
     if (section === 'development') return reads.loadDevelopment(id);
     if (section === 'grades') {
       const grades = state.read.children[id]?.grades;
@@ -2431,6 +2518,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     discardLeave() { resetLeave(); },
     loadLeaves(id) { if (ownsGuardianChild(id)) return reads.loadLeaves(id); },
     retryProfile(id) { if (ownsChild(id)) return reads.loadProfile(id, { force: true }); },
+    retryAwards(id) { if (ownsChild(id)) return reads.loadAwards(id, { force: true }); },
     retryTimetable(id) { if (ownsChild(id)) return reads.loadTimetable(id, { force: true }); },
     retryTransport(id) { if (ownsGuardianChild(id)) return reads.loadTransport(id, { force: true }); },
     retryFeeNotices(id) { if (ownsGuardianChild(id)) return reads.loadFeeNotices(id, { force: true }); },
@@ -2496,6 +2584,7 @@ const icons = {
   phone: '<rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 8h.01M11 12h1v5h1"/>',
   activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+  award: '<circle cx="12" cy="8" r="5"/><path d="m8.5 12-2 8 4-2 1.5 3 1.5-3 4 2-2-8"/>',
 };
 function icon(name) { return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`; }
 function busyIcon() { return `<span class="busy-icon">${icon('hourglass')}</span>`; }
@@ -3172,6 +3261,8 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
           content = timetableMarkup(data?.timetable, timetableDay);
         } else if (section === 'transport') {
           content = transportMarkup(data?.transport);
+        } else if (section === 'awards') {
+          content = awardsMarkup(data?.awards, student);
         } else if (section === 'money') {
           const savings = `<section class="data-card"${student ? ' aria-label="เงินออม"' : ''} aria-busy="${!data || data.savings.loading || s.read.moneyLoading}">${student ? '' : '<h2>เงินออม</h2>'}${savingsMarkup(data?.savings, s.read.money, expandedSavings, s.read.moneyLoading)}</section>`;
           content = student ? savings : feeNoticesMarkup(data?.feeNotices, true) +
@@ -3182,10 +3273,11 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
         }
         main.innerHTML = `<section class="child-section">${childSectionMarkup(child, sectionTitle, data, subtitle, student)}<div class="child-section-content">${kindergartenSectionNav(child, section, student)}${content}</div></section>`;
       }
-      if (data && ['', 'profile', 'grades', 'attendance', 'development', 'timetable', 'transport', 'money'].includes(section)) {
+      if (data && ['', 'profile', 'grades', 'attendance', 'development', 'timetable', 'transport', 'money', 'awards'].includes(section)) {
         void Promise.resolve().then(() => controller.loadChildPage(id, section));
       }
       main.querySelector('#retry-profile')?.addEventListener('click', () => { void controller.retryProfile(id); });
+      main.querySelector('#retry-awards')?.addEventListener('click', () => { void controller.retryAwards(id); });
       main.querySelector('#retry-timetable')?.addEventListener('click', () => { void controller.retryTimetable(id); });
       main.querySelector('#retry-transport')?.addEventListener('click', () => { void controller.retryTransport(id); });
       main.querySelector('#retry-fee-notices')?.addEventListener('click', () => { void controller.retryFeeNotices(id); });
