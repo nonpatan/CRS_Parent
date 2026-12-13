@@ -535,8 +535,9 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
       if (version !== ownVersion) return;
       if (error || !Array.isArray(data) || data.some(row => !row || !validSchoolDate(row.comp_date) ||
           row.year == null || typeof row.activity_name !== 'string')) throw new Error('Invalid awards');
-      entry.rows = data.map(({ year, comp_date, activity_name, event_name, level, medal, rank_no, score, is_representative, coaches }) => ({
+      entry.rows = data.map(({ year, comp_date, activity_name, event_name, level, medal, rank_no, score, is_representative, certificate_path, coaches }) => ({
         year: String(year), comp_date, activity_name, event_name, level, medal, rank_no, score, is_representative,
+        certificate_path: validCertificatePath(certificate_path) ? certificate_path : null,
         coaches: Array.isArray(coaches) ? coaches.filter(name => typeof name === 'string' && name.trim()) : [],
       }));
       entry.error = '';
@@ -1960,6 +1961,27 @@ function moneyTile(data, read, href, student) {
 }
 const awardsError = 'โหลดผลงานและรางวัลไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองใหม่';
 const awardsEmpty = 'ยังไม่มีผลงานในระบบ';
+const certificateOpenError = 'เปิดเกียรติบัตรไม่สำเร็จ ลองใหม่อีกครั้ง';
+const certificateUuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const certificatePathFormat = new RegExp(`^${certificateUuid}/${certificateUuid}\\.pdf$`);
+const validCertificatePath = value => typeof value === 'string' && certificatePathFormat.test(value);
+
+export async function openAwardCertificate(sb, path, win, isCurrent = () => true) {
+  if (!validCertificatePath(path)) throw new Error(certificateOpenError);
+  // เปิดจากจังหวะกดโดยตรง เพื่อให้ Safari/PWA อนุญาตก่อนเริ่มขอลิงก์
+  const tab = win.open('', '_blank');
+  if (!tab) throw new Error(certificateOpenError);
+  try {
+    tab.opener = null;
+    const { data, error } = await sb.storage.from('award-certificates').createSignedUrl(path, 300);
+    if (error || !data?.signedUrl) throw new Error(certificateOpenError);
+    if (!isCurrent()) tab.close();
+    else if (!tab.closed) tab.location.replace(data.signedUrl);
+  } catch (error) {
+    tab.close();
+    throw error;
+  }
+}
 
 // ใช้ป้ายผลเดียวกับ CRS MIS ฝั่งครู
 export function competitionResultLabel(row) {
@@ -2007,6 +2029,10 @@ export function awardsMarkup(entry, student = false) {
         ${row.coaches?.length ? `<p class="muted">ครูผู้ฝึกสอน: ${escapeHtml(row.coaches.join(' · '))}</p>` : ''}
         ${row.is_representative ? '<p class="award-representative">ได้เป็นตัวแทนไปแข่งระดับถัดไป</p>' : ''}
         ${row.score != null ? `<p class="award-score">คะแนน ${escapeHtml(row.score)}</p>` : ''}
+        ${validCertificatePath(row.certificate_path) ? `<button class="button secondary award-certificate" type="button"
+          data-certificate-path="${escapeHtml(row.certificate_path)}">${icon('document')}<span>ดูเกียรติบัตร</span></button>
+          <p class="muted" data-certificate-status role="status"></p>
+          <p class="field-error" data-certificate-error role="alert"></p>` : ''}
       </article>`;
     }).join('')}</section>`).join('');
   return (content || `<section class="data-card award-card"><h2>${awardsEmpty}</h2>
@@ -2586,6 +2612,7 @@ const icons = {
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 8h.01M11 12h1v5h1"/>',
   activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
   award: '<circle cx="12" cy="8" r="5"/><path d="m8.5 12-2 8 4-2 1.5 3 1.5-3 4 2-2-8"/>',
+  document: '<path d="M13 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9zM13 3v6h6M9 13h6m-6 4h6"/>',
 };
 function icon(name) { return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`; }
 function busyIcon() { return `<span class="busy-icon">${icon('hourglass')}</span>`; }
@@ -3279,6 +3306,30 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       }
       main.querySelector('#retry-profile')?.addEventListener('click', () => { void controller.retryProfile(id); });
       main.querySelector('#retry-awards')?.addEventListener('click', () => { void controller.retryAwards(id); });
+      if (section === 'awards') main.querySelectorAll('[data-certificate-path]').forEach(button => {
+        button.addEventListener('click', async () => {
+          const card = button.closest('.award-card');
+          const status = card.querySelector('[data-certificate-status]');
+          const error = card.querySelector('[data-certificate-error]');
+          const path = button.dataset.certificatePath;
+          const accountId = s.session.user.id;
+          const read = s.read;
+          button.disabled = true;
+          status.textContent = 'กำลังเปิด…';
+          error.textContent = '';
+          try {
+            await openAwardCertificate(sb, path, win, () =>
+              controller.state.session?.user.id === accountId &&
+              win.location.hash === childHref(id) + '/awards' &&
+              read.children[id]?.awards.rows?.some(row => row.certificate_path === path));
+          } catch {
+            error.textContent = certificateOpenError;
+          } finally {
+            status.textContent = '';
+            button.disabled = false;
+          }
+        });
+      });
       main.querySelector('#retry-timetable')?.addEventListener('click', () => { void controller.retryTimetable(id); });
       main.querySelector('#retry-transport')?.addEventListener('click', () => { void controller.retryTransport(id); });
       main.querySelector('#retry-fee-notices')?.addEventListener('click', () => { void controller.retryFeeNotices(id); });

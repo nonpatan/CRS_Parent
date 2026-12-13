@@ -448,6 +448,9 @@ a.child-tile:active, .hub-children a:active { opacity: .78; }
   color: var(--teal); font-size: 1.125rem; font-weight: 700; }
 .award-representative { color: var(--teal); font-weight: 600; }
 .award-score { font-variant-numeric: tabular-nums; }
+.award-certificate { margin-top: 8px; }
+.award-certificate svg { width: 18px; height: 18px; flex: 0 0 18px; }
+.award-card > :is([data-certificate-status], [data-certificate-error]):empty { position: absolute; }
 .awards-footer { margin-top: 16px; }
 .timetable-tile :is(.tile-value, .tile-detail) { max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile-warning, .tile-warning-size {
