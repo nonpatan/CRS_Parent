@@ -1,7 +1,7 @@
 {
   "id": "./",
-  "name": "CRS MIS (ผู้ปกครอง-นักเรียน)",
-  "short_name": "CRS MIS",
+  "name": "CRS MIS Parent-Student",
+  "short_name": "CRS Family",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

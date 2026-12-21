@@ -3161,7 +3161,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     success.hidden = !(s.resumeNotice || s.success); success.textContent = s.resumeNotice || s.success;
     main.setAttribute('aria-busy', String(route === 'loading' || s.redeemBusy || s.leaveBusy || !!cancellingSlip));
     if (route === 'login') {
-      doc.title = 'CRS MIS (ผู้ปกครอง-นักเรียน) — โรงเรียนเจริญศึกษา';
+      doc.title = 'CRS MIS Parent-Student — โรงเรียนเจริญศึกษา';
       main.innerHTML = `<section class="login-screen"><div class="login-hero"><div class="crest"><img src="./icons/icon-192.png" alt="ตราโรงเรียนเจริญศึกษา" width="80" height="80"></div>
         <p class="school">โรงเรียนเจริญศึกษา</p><h1 tabindex="-1"><span class="login-title">CRS MIS</span> <span class="login-subtitle">ผู้ปกครอง-นักเรียน</span></h1><p class="tagline">ติดตามลูกได้ทุกวัน ในมือถือของคุณ</p></div>
         <div class="login-sheet"><ul class="features">
