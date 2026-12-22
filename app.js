@@ -150,7 +150,14 @@ export function thaiDate(day, options = {}) {
   return new Intl.DateTimeFormat('th-TH', { timeZone: 'Asia/Bangkok', day: 'numeric', month: 'short', year: 'numeric', ...options })
     .format(new Date(day.length === 10 ? `${day}T12:00:00+07:00` : day));
 }
-export function baht(amount) { return `${Number(amount).toLocaleString('th-TH')} บาท`; }
+function formatMoney(value) {
+  const rounded = Math.round(Number(value) * 100) / 100;
+  return rounded.toLocaleString('th-TH', {
+    minimumFractionDigits: Number.isInteger(rounded) ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+}
+export function baht(amount) { return `${formatMoney(amount)} บาท`; }
 const resource = () => ({ rows: [], loading: true, error: '' });
 function validSchoolDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -1645,7 +1652,7 @@ export function transportMarkup(entry) {
 const feeNoticeTitle = 'ใบแจ้งค่าธรรมเนียม';
 const feeNoticeError = 'โหลดใบแจ้งค่าธรรมเนียมไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองใหม่';
 const feeNoticeMismatch = 'ยอดรวมคงเหลือไม่ตรงกับยอดค้างชำระ กรุณาสอบถามฝ่ายการเงินของโรงเรียน';
-const invoiceAmount = value => value.toLocaleString('th-TH', { maximumFractionDigits: 2 }).replace(/^-/, '−');
+const invoiceAmount = value => formatMoney(value).replace(/^-/, '−');
 
 function invoiceSummary({ year, grade_level: grade }, { term, published_at: publishedAt, charges, payments }, module) {
   const { buildInvoiceRows, computeFeeOutstanding, MANUAL_NOTE_PLACEHOLDER } = module;
