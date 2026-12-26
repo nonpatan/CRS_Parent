@@ -954,18 +954,20 @@ function developmentTerm(view) {
 
 const developmentError = 'ยังแสดงผลไม่ได้ ลองใหม่';
 function reportExtras(data, primary, module) {
-  const { term, comment, traits, trait_results, activity_categories, activity_assessments,
+  const { term, comment, traits, literacy, trait_results, activity_categories, activity_assessments,
     activity_member_ids, activity_results, external_activity_results } = data;
   if (![traits, trait_results, activity_categories, activity_assessments, activity_member_ids,
     activity_results, external_activity_results].every(Array.isArray)) throw Error('Invalid report payload');
   const options = { primary, half: primary ? primaryPeriod(term) : '', term: String(term) };
   const terms = module.reportTerms(options);
+  const literacyItem = Array.isArray(literacy) ? literacy[0] : undefined;
   return { released: true, comment: typeof comment === 'string' ? comment : '',
     activities: module.activityRows(activity_categories, activity_assessments, new Set(activity_member_ids),
       new Map(activity_results.map(row => [row.assessment_id, row.passed])), terms, external_activity_results),
     traits: traits.slice().sort((a, b) => a.seq - b.seq).map(trait => ({
       name: trait.name, level: module.traitLevel(trait_results, trait.id, options),
     })),
+    literacyLevel: literacyItem ? module.traitLevel(trait_results, literacyItem.id, options) : undefined,
     competency: reportCompetency(data),
   };
 }
@@ -1085,6 +1087,10 @@ export function gradesMarkup(child, grades) {
 }
 
 const traitLabels = ['ไม่ผ่าน', 'ผ่าน', 'ดี', 'ดีเยี่ยม'];
+function traitDevelopmentRow({ name, level }) {
+  return { name, label: traitLabels[level] ?? 'ยังไม่ประเมิน',
+    tone: level === null ? 'neutral' : level === 0 ? 'danger' : 'positive' };
+}
 function developmentRows(rows) {
   return `<ul class="development-rows">${rows.map(({ name, label, tone, followUp, score }) => {
     const level = tone ? `<strong class="development-result ${tone}">${escapeHtml(label)}</strong>`
@@ -1113,7 +1119,7 @@ export function developmentMarkup(view) {
   if (entry.error) return chips + retry;
   const { result } = entry;
   if (!result.released) return chips + `<p class="data-status" role="status">${releaseMessage(term, result.release_date, 'ยังไม่มีการประกาศผล')}</p>`;
-  const { comment, activities, traits, competency } = result;
+  const { comment, activities, traits, literacyLevel, competency } = result;
   const competencyContent = competency
     ? `${developmentRows(competency.rows)}<p class="helper">บันทึกผลเมื่อ <time datetime="${escapeHtml(competency.publishedAt)}">${escapeHtml(thaiDate(competency.publishedAt))}</time></p>`
     : `<p class="data-status">${competency === false ? 'ภาคนี้ไม่มีผลสมรรถนะ' : 'ครูยังไม่ได้บันทึกผลสมรรถนะของภาคนี้'}</p>`;
@@ -1122,13 +1128,16 @@ export function developmentMarkup(view) {
   const activityContent = activities.length ? developmentRows(activities.map(({ name, result }) => ({ name, label: result,
     tone: result === 'ผ่าน' ? 'positive' : result === 'ไม่ผ่าน' ? 'danger' : 'neutral', followUp: result === 'ไม่ผ่าน',
   }))) : '<p class="data-status">ยังไม่มีกิจกรรมในภาคนี้</p>';
-  const traitContent = traits.some(trait => trait.level !== null) ? developmentRows(traits.map(({ name, level }) => ({ name,
-    label: traitLabels[level] ?? 'ยังไม่ประเมิน', tone: level === null ? 'neutral' : level === 0 ? 'danger' : 'positive',
-  }))) : '<p class="data-status">ครูยังไม่ได้ประเมิน</p>';
+  const traitContent = traits.some(trait => trait.level !== null) ? developmentRows(traits.map(traitDevelopmentRow))
+    : '<p class="data-status">ครูยังไม่ได้ประเมิน</p>';
+  const literacyRow = { name: 'ผลการประเมินรวม', level: literacyLevel };
+  const literacyCard = literacyLevel === undefined ? '' : `
+    <section class="data-card"><h2>การอ่าน คิดวิเคราะห์ และเขียน</h2>${developmentRows([literacyLevel === null
+      ? { name: literacyRow.name, label: 'ครูยังไม่ได้ประเมิน' } : traitDevelopmentRow(literacyRow)])}</section>`;
   return chips + (comment ? `<section class="data-card development-comment"><h2>ความเห็นครูประจำชั้น</h2>
     <p class="development-byline">ครูประจำชั้น · ภาคเรียนที่ ${escapeHtml(term.term)}/${escapeHtml(term.year)}</p><p class="development-message">${escapeHtml(comment)}</p></section>` : '') +
     `<section class="data-card"><h2>กิจกรรมพัฒนาผู้เรียน</h2>${activityContent}</section>${competency === false ? '' : `
-    ${competencyCard}`}
+    ${competencyCard}`}${literacyCard}
     <section class="data-card"><h2>คุณลักษณะอันพึงประสงค์</h2>${traitContent}</section>`;
 }
 
