@@ -970,6 +970,7 @@ function reportExtras(data, primary, module) {
   };
 }
 function reportCompetency({ competencies, competency_results, competency_published_at: publishedAt }) {
+  if (Array.isArray(competencies) && !competencies.length) return false;
   if (!Array.isArray(competencies) || !Array.isArray(competency_results) ||
       typeof publishedAt !== 'string' || !Number.isFinite(Date.parse(publishedAt))) return null;
   const byId = new Map(competency_results.map(row => [row.competency_id, row]));
@@ -1115,7 +1116,7 @@ export function developmentMarkup(view) {
   const { comment, activities, traits, competency } = result;
   const competencyContent = competency
     ? `${developmentRows(competency.rows)}<p class="helper">บันทึกผลเมื่อ <time datetime="${escapeHtml(competency.publishedAt)}">${escapeHtml(thaiDate(competency.publishedAt))}</time></p>`
-    : '<p class="data-status">ครูยังไม่ได้บันทึกผลสมรรถนะของภาคนี้</p>';
+    : `<p class="data-status">${competency === false ? 'ภาคนี้ไม่มีผลสมรรถนะ' : 'ครูยังไม่ได้บันทึกผลสมรรถนะของภาคนี้'}</p>`;
   const competencyCard = `<section class="data-card"><h2>สมรรถนะสำคัญ</h2>${competencyContent}</section>`;
   if (view.kindergarten) return chips + competencyCard;
   const activityContent = activities.length ? developmentRows(activities.map(({ name, result }) => ({ name, label: result,
@@ -1126,8 +1127,8 @@ export function developmentMarkup(view) {
   }))) : '<p class="data-status">ครูยังไม่ได้ประเมิน</p>';
   return chips + (comment ? `<section class="data-card development-comment"><h2>ความเห็นครูประจำชั้น</h2>
     <p class="development-byline">ครูประจำชั้น · ภาคเรียนที่ ${escapeHtml(term.term)}/${escapeHtml(term.year)}</p><p class="development-message">${escapeHtml(comment)}</p></section>` : '') +
-    `<section class="data-card"><h2>กิจกรรมพัฒนาผู้เรียน</h2>${activityContent}</section>
-    ${competencyCard}
+    `<section class="data-card"><h2>กิจกรรมพัฒนาผู้เรียน</h2>${activityContent}</section>${competency === false ? '' : `
+    ${competencyCard}`}
     <section class="data-card"><h2>คุณลักษณะอันพึงประสงค์</h2>${traitContent}</section>`;
 }
 
@@ -1913,7 +1914,8 @@ function developmentTile(child, view, link) {
   if (isKindergarten(child)) {
     const detail = view?.terms.error || entry?.error ? 'ยังแสดงผลไม่ได้'
       : entry?.result?.competency ? `สมรรถนะสำคัญ · ภาค ${term.term}/${term.year}`
-        : entry?.result?.released ? 'ครูยังไม่ได้บันทึกผลสมรรถนะ' : 'ยังไม่ประกาศผล';
+        : entry?.result?.competency === false ? 'ภาคนี้ไม่มีผลสมรรถนะ'
+          : entry?.result?.released ? 'ครูยังไม่ได้บันทึกผลสมรรถนะ' : 'ยังไม่ประกาศผล';
     return childTile('พัฒนาการ', 'activity', { href: link + '/development', busy, detail });
   }
   const activities = entry?.result?.activities;
