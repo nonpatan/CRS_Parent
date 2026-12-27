@@ -4053,7 +4053,7 @@ export async function start() {
   // The shell remains available offline. Auth/CDN errors have a visible retry path.
   const updates = registerAppServiceWorker();
   try {
-    const { createClient } = await import('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm');
+    const { createClient } = await import('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.121.0/+esm');
     window.removeEventListener('beforeinstallprompt', capturePrompt);
     const app = mountParentApp(createClient(SUPABASE_URL, SUPABASE_ANON_KEY, CLIENT_OPTIONS), window, document, initialPrompt, updates);
     updates.setStateReader(() => app.controller.state);
