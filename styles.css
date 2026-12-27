@@ -702,3 +702,76 @@ textarea[aria-invalid="true"] { border-color: var(--danger); }
 .push-card :is(.button.full, details) { margin-top: 12px; }
 .push-card summary { color: var(--teal); min-height: 44px; cursor: pointer; align-content: center; }
 :is(#push-error, #notification-read-error):empty { margin: 0; }
+
+/* แบบสอบถามผู้ปกครอง */
+.survey-invites { display: grid; gap: 8px; padding-bottom: 16px; }
+.survey-invite { padding: 16px; border-radius: 18px; border-inline-start: 5px solid var(--teal); background: var(--white); box-shadow: var(--shadow); }
+.survey-invite h2 { font-size: 1.125rem; margin: 0 0 4px; }
+.survey-invite p { margin: 0 0 4px; }
+.survey-invite .button { margin-top: 8px; }
+.survey-content {
+  padding: 16px max(16px, env(safe-area-inset-right)) 24px max(16px, env(safe-area-inset-left));
+  overflow-wrap: anywhere;
+}
+.survey-screen .child-section-header > p { margin: 0; font-size: 1rem; }
+.survey-progress {
+  position: sticky; top: env(safe-area-inset-top); z-index: 5;
+  padding: 8px max(16px, env(safe-area-inset-right)) 8px max(16px, env(safe-area-inset-left));
+  background: var(--bg); border-bottom: 1px solid var(--line); color: var(--ink); font-weight: 600;
+}
+.survey-bar { height: 8px; margin-top: 4px; border-radius: 8px; overflow: hidden; background: var(--line); }
+.survey-bar span { display: block; height: 100%; background: var(--teal); transition: width .2s; }
+.survey-privacy {
+  display: flex; align-items: flex-start; gap: 8px; margin-bottom: 16px; padding: 12px;
+  background: var(--teal-soft); color: var(--teal-deep); border-radius: 14px;
+}
+.survey-privacy p { min-width: 0; margin: 0; }
+.survey-privacy svg { width: 20px; height: 20px; margin-top: .2em; }
+.survey-question, .survey-comment {
+  min-width: 0; margin: 0 0 16px; padding: 16px; border: 1px solid var(--line);
+  border-radius: 18px; background: var(--white);
+}
+.survey-question legend {
+  float: left; width: 100%; padding: 0; margin-bottom: 8px; font-weight: 600; line-height: 1.5;
+}
+.survey-options {
+  clear: both; display: grid; gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(7.5rem, calc((100% - 8px) / 2))), 1fr));
+}
+.survey-option {
+  display: flex; align-items: center; gap: 8px; min-height: 48px; min-width: 0; margin: 0; padding: 8px;
+  border: 1px solid var(--muted); border-radius: 12px; cursor: pointer; font-weight: 400; line-height: 1.5;
+}
+.survey-option:has(:checked) { border-color: var(--teal); color: var(--teal-deep); background: var(--teal-soft); font-weight: 600; }
+.survey-option:has(:focus-visible) { outline: 3px solid var(--teal); outline-offset: 2px; }
+.survey-option input { flex: none; width: 20px; min-height: 0; height: 20px; padding: 0; margin: 0; accent-color: var(--teal); }
+.survey-option input:focus-visible { outline-offset: 1px; }
+.survey-option span { min-width: 0; }
+.survey-comment textarea {
+  display: block; width: 100%; min-height: 88px; padding: 8px 12px; font: inherit; font-size: 1rem;
+  border-radius: 12px; border: 1px solid var(--muted); color: var(--ink); background: var(--white); resize: vertical;
+}
+.survey-comment textarea:focus-visible { outline: 3px solid var(--teal); outline-offset: 2px; }
+.survey-comment p { margin: 4px 0 0; text-align: end; }
+.survey-content :is(fieldset, label, input, textarea, button, a, [tabindex]) { scroll-margin-top: calc(env(safe-area-inset-top) + 5rem); }
+.survey-incomplete { margin-top: 8px; text-align: center; }
+.survey-incomplete p { margin: 0; }
+.survey-incomplete a { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; }
+.survey-error { background: var(--danger-soft); color: var(--danger); padding: 8px 12px; border-radius: 12px; margin: 0 0 8px; }
+#survey-load-feedback:not([hidden]) { margin-bottom: 16px; }
+.survey-teachers { display: grid; gap: 8px; }
+.survey-teacher.button {
+  justify-content: space-between; flex-wrap: wrap; text-align: start; min-height: 64px;
+  border-color: var(--line); background: var(--white); color: var(--ink);
+}
+.survey-teacher > span:first-child { flex: 1 1 8rem; min-width: 0; }
+.survey-teacher .muted { display: block; font-weight: 400; }
+.survey-tag { padding: 3px 8px; border-radius: 12px; background: var(--amber-soft); color: var(--amber); }
+.survey-tag.is-answered { background: var(--teal-soft); color: var(--teal); }
+.survey-result { text-align: center; }
+.survey-result .actions { gap: 8px; }
+.survey-done-mark {
+  display: grid; place-items: center; width: 64px; height: 64px; margin: 8px auto 12px;
+  border-radius: 50%; background: var(--teal-soft); color: var(--teal);
+}
+.survey-done-mark svg { width: 32px; height: 32px; }

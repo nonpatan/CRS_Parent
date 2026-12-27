@@ -33,6 +33,7 @@ const childSections = {
   profile: 'ข้อมูลประจำตัว',
   transport: 'รถรับส่ง',
   awards: 'ผลงาน · รางวัล',
+  survey: 'แบบสอบถาม',
 };
 
 function childLocation(hash) {
@@ -50,7 +51,7 @@ export function isStudentAccount(children) {
 function studentHubRedirect(children, hash) {
   if (!isStudentAccount(children)) return '';
   if (hash === '#redeem') return childHref(children[0].student_id);
-  if (/^(?:#child\/[^/]+\/transport|#leave\/[^/]+)$/.test(hash)) {
+  if (/^(?:#child\/[^/]+\/(?:transport|survey)|#leave\/[^/]+)$/.test(hash)) {
     const { id } = childLocation(hash);
     const child = children.find(item => String(item.student_id) === id) || children[0];
     return childHref(child.student_id);
@@ -163,6 +164,53 @@ function validSchoolDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const date = new Date(`${value}T12:00:00Z`);
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+const surveyTitle = 'แบบสอบถามถึงครูประจำชั้น';
+const surveyLoadError = 'โหลดแบบสอบถามไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองใหม่';
+const surveySendError = 'ส่งไม่สำเร็จ คำตอบยังอยู่ กดส่งอีกครั้ง';
+const surveyResults = {
+  sent: 'ส่งคำตอบแล้ว ขอบคุณครับ',
+  answered: 'ตอบแล้ว ขอบคุณ',
+  already_answered: 'มีผู้ปกครองตอบให้นักเรียนคนนี้แล้ว นักเรียน 1 คนตอบได้ 1 ครั้ง',
+  closed: 'ปิดรับคำตอบแล้ว',
+  not_allowed: 'ตอบแบบสอบถามนี้ไม่ได้ กรุณาติดต่อโรงเรียน',
+  empty: 'ตอนนี้ไม่มีแบบสอบถามที่เปิดรับ',
+};
+const surveyCommentLimit = 1000;
+const surveyText = value => typeof value === 'string' && !!value.trim();
+const surveyRowKey = (studentId, targetId) => JSON.stringify([studentId, targetId]);
+
+function surveyRows(data, children) {
+  const ids = new Set(children.map(child => String(child.student_id)));
+  const seen = new Set();
+  return data.filter(row => {
+    if (![row?.target_id, row?.student_id, row?.teacher_name, row?.grade_level, row?.classroom].every(surveyText) ||
+        !ids.has(row.student_id) || typeof row.answered !== 'boolean' || typeof row.intro !== 'string' ||
+        !validSchoolDate(row.closes_on)) return false;
+    const unique = (rows, size, key, valid) => Array.isArray(rows) && rows.length === size &&
+      rows.every(valid) && new Set(rows.map(item => item[key])).size === size;
+    if (!unique(row.scale, 4, 'score', item => Number.isInteger(item?.score) && surveyText(item.label)) ||
+        !unique(row.items, 7, 'no', item => Number.isSafeInteger(item?.no) && item.no > 0 && surveyText(item.text)) ||
+        !unique(row.open_questions, 2, 'key', item => surveyText(item?.key) && surveyText(item.label))) return false;
+    const key = surveyRowKey(row.student_id, row.target_id);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+const newSurveyRead = () => ({ ...resource(), pending: null, loadedAt: undefined, updates: new Map() });
+function applySurveyUpdates(rows, updates) {
+  return rows.flatMap(row => {
+    const outcome = updates.get(surveyRowKey(row.student_id, row.target_id));
+    if (outcome === 'closed' || outcome === 'not_allowed') return [];
+    return outcome ? [{ ...row, answered: true }] : [row];
+  });
+}
+function surveyProgress(draft) {
+  const missing = draft.row.items.filter(({ no }) => !draft.row.scale.some(({ score }) => draft.scores[no] === score));
+  return { count: draft.row.items.length - missing.length, missing };
 }
 export const LEAVE_ERRORS = {
   not_my_child: 'บัญชีนี้ยังยื่นใบลาให้นักเรียนคนนี้ไม่ได้ กรุณาตรวจบัญชีหรือขอให้ครูตรวจการผูกบัญชี',
@@ -323,7 +371,7 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
   loadMoney = () => import(MONEY_MODULE_URL), loadGrades = () => import(GRADES_MODULE_URL),
   loadReport = () => import(REPORT_MODULE_URL) } = {}) {
   const state = { children: {}, feed: resource(), calendar: resource(), schoolDays: null,
-    money: null, moneyLoading: false, slips: newSlipList(), today: bangkokDate(now()), loading: false, loadedAt: {} };
+    money: null, moneyLoading: false, slips: newSlipList(), surveys: newSurveyRead(), today: bangkokDate(now()), loading: false, loadedAt: {} };
   let version = 0, moneyPending, schoolDaysPending, schoolDaysThrough = '';
   const revisions = new WeakMap();
   const termRequests = new WeakMap();
@@ -336,8 +384,41 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
     state.children = {}; state.feed = resource(); state.calendar = resource();
     state.money = null; state.moneyLoading = false;
     state.slips = newSlipList();
+    state.surveys = newSurveyRead();
     state.schoolDays = null; schoolDaysPending = undefined; schoolDaysThrough = '';
     state.loading = false; state.loadedAt = {};
+  }
+  function loadSurveys(children, { force = false } = {}) {
+    if (!children.length || isStudentAccount(children)) return;
+    const ownVersion = version, target = state.surveys;
+    if (target.pending && !force) return target.pending;
+    const updates = target.updates = new Map();
+    const current = () => version === ownVersion && target.updates === updates;
+    const response = (async () => sb.rpc('my_eval_surveys'))();
+    const pending = (async () => {
+      try {
+        const { data, error } = await response;
+        if (!current()) return null;
+        if (error || !Array.isArray(data)) throw Error('Invalid survey response');
+        target.rows = applySurveyUpdates(surveyRows(data, children), updates);
+        target.error = '';
+        return target.rows;
+      } catch {
+        if (current()) target.error = surveyLoadError;
+        return null;
+      } finally {
+        if (current()) {
+          target.pending = null; target.loading = false; target.loadedAt = now().getTime(); changed();
+        }
+      }
+    })();
+    target.pending = pending;
+    return pending;
+  }
+  function updateSurveyResult(studentId, targetId, outcome) {
+    const target = state.surveys;
+    target.updates.set(surveyRowKey(studentId, targetId), outcome);
+    target.rows = applySurveyUpdates(target.rows, target.updates);
   }
   async function load(children, { quiet = false, page = 'all', studentId = '', section = '' } = {}) {
     const knownYearStart = state.schoolDays?.year_start;
@@ -418,6 +499,7 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
     })() : Promise.resolve(state.schoolDays);
     if (attendance || timetable) schoolDaysPending = schoolDays;
     const jobs = [money, schoolDays];
+    if (guardian && (page === 'all' || page === 'home')) jobs.push(loadSurveys(children));
     if (quiet && guardianFinance && (section === 'money' || state.slips.started)) jobs.push(loadPaymentSlips({ quiet: true }));
     if (page === 'all' || page === 'home') jobs.push(fetchRows(state.feed, 'parent_feed', { p_days: 14 },
       rows => guardian ? rows : rows.filter(row => row.kind === 'attendance' || row.kind === 'savings')));
@@ -933,7 +1015,7 @@ export function createReadController(sb, { changed = () => {}, leavesChanged = (
       }
     }
   }
-  return { state, load, reset, loadLeaves, loadProfile, loadAwards, loadTimetable, loadTransport, loadFeeNotices, loadPaymentSlips, loadSubjectAttendance, loadGrades: loadGradeTerms,
+  return { state, load, reset, loadSurveys, updateSurveyResult, loadLeaves, loadProfile, loadAwards, loadTimetable, loadTransport, loadFeeNotices, loadPaymentSlips, loadSubjectAttendance, loadGrades: loadGradeTerms,
     loadGradeSummary, selectGradeTerm, loadDevelopment };
 }
 
@@ -2247,10 +2329,10 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     code: '', redeemError: '', redeemBusy: false, lockedUntil: 0,
     loginError: '', loginBusy: false, signoutBusy: false, success: '', resumeNotice: '',
     leaveDraft: null, leaveBusy: false, leaveError: '', cancelBusyId: '', cancelError: '',
-    inbox: null, push: null,
+    survey: null, inbox: null, push: null,
   };
   let epoch = 0, request = 0, mutation = 0, authRevision = 0, subscription, stopped = false;
-  let pendingPush;
+  let pendingPush, surveySubmission;
   function resetNotifications() {
     state.inbox = { ...resource(), loadedAt: 0, pending: null, busy: '', readError: '', revision: 0 };
     state.push = { status: 'loading', busy: '', error: '', revision: 0 };
@@ -2268,6 +2350,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
   state.read = reads.state;
   const clearPrivateState = () => {
     reads.reset(); resetLeave(); resetNotifications(); clearResumeNotice();
+    state.survey = null; surveySubmission = null;
     state.children = []; state.loaded = false; state.loading = false; state.loadError = '';
     state.code = ''; state.redeemError = ''; state.redeemBusy = false; state.lockedUntil = 0;
     state.success = ''; state.loginBusy = false; state.signoutBusy = false;
@@ -2287,6 +2370,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     if (!state.session || state.signoutBusy) return;
     const ownEpoch = epoch, ownRequest = ++request;
     reads.reset(); resetLeave(); resetNotifications();
+    state.survey = null; surveySubmission = null;
     state.children = []; state.loaded = false; state.loading = true; state.loadError = ''; notify();
     try {
       const { data, error } = await sb.rpc('my_children');
@@ -2373,6 +2457,59 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
   }
   const ownsChild = id => !!state.session && !state.signoutBusy && state.children.some(child => String(child.student_id) === String(id));
   const ownsGuardianChild = id => ownsChild(id) && !isStudentAccount(state.children);
+  function beginSurvey(studentId) {
+    if (!ownsGuardianChild(studentId)) return null;
+    if (state.survey?.studentId !== studentId) {
+      state.survey = { studentId, targetId: '', draft: null, busy: false, result: '', submitError: '' };
+    }
+    return state.survey;
+  }
+  function chooseSurvey(studentId, targetId) {
+    if (!ownsGuardianChild(studentId) || !state.read.surveys.rows.some(row =>
+      row.student_id === studentId && row.target_id === targetId)) return;
+    state.survey = { studentId, targetId, draft: null, busy: false, result: '', submitError: '' };
+    notify();
+  }
+  async function submitSurvey(page = state.survey) {
+    const draft = page?.draft;
+    if (!draft || page !== state.survey || surveySubmission || !ownsGuardianChild(page.studentId) ||
+        surveyProgress(draft).missing.length) return;
+    const row = draft.row, ownEpoch = epoch, read = state.read.surveys, operation = {};
+    const current = () => epoch === ownEpoch && state.read.surveys === read;
+    surveySubmission = operation; page.busy = true; page.submitError = ''; notify();
+    let result;
+    try {
+      const { data, error } = await sb.rpc('submit_eval_survey', {
+        p_target_id: row.target_id,
+        p_student_id: row.student_id,
+        p_scores: Object.fromEntries(row.items.map(({ no }) => [no, draft.scores[no]])),
+        p_comments: Object.fromEntries(row.open_questions.flatMap(({ key }) => {
+          const text = Array.from((draft.comments[key] || '').trim()).slice(0, surveyCommentLimit).join('');
+          return text ? [[key, text]] : [];
+        })),
+      });
+      if (!current()) return;
+      if (!error && data?.ok === true) result = 'sent';
+      else if (!error && data?.ok === false && ['already_answered', 'closed', 'not_allowed'].includes(data.error)) result = data.error;
+      else throw Error('Unknown survey submission result');
+    } catch {
+      if (!current()) return;
+      // The reply may have been lost after the transaction committed.
+      const rows = await reads.loadSurveys(state.children, { force: true });
+      if (!current()) return;
+      if (rows?.some(item => item.target_id === row.target_id && item.student_id === row.student_id && item.answered)) result = 'sent';
+    } finally {
+      if (surveySubmission === operation) surveySubmission = null;
+    }
+    page.busy = false;
+    if (result) {
+      reads.updateSurveyResult(row.student_id, row.target_id, result);
+      page.result = result; page.draft = null;
+    } else {
+      page.submitError = surveySendError;
+    }
+    notify();
+  }
   async function submitLeave() {
     const draft = state.leaveDraft;
     if (!draft || !ownsGuardianChild(draft.studentId) || state.leaveBusy || state.cancelBusyId) return false;
@@ -2514,15 +2651,22 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
   }
   async function refreshOnReturn() {
     if (stopped || !state.session || state.signoutBusy || !state.loaded || state.loading ||
-        state.read.loading || state.leaveDraft || state.leaveBusy || state.cancelBusyId || state.redeemBusy) return;
+        state.leaveDraft || state.leaveBusy || state.cancelBusyId || state.redeemBusy) return;
     const route = routeFor(state, hash());
-    if (['home', 'account'].includes(route)) void checkPush();
-    if (['home', 'notifications'].includes(route)) void loadNotifications({ quiet: true });
-    if (!['home', 'child', 'childSection', 'calendar'].includes(route)) return;
     const isChild = route === 'child' || route === 'childSection';
     const { id: studentId, section } = isChild
       ? childLocation(studentHubRedirect(state.children, hash()) || hash()) : { id: '', section: '' };
-    if (isChild && !ownsChild(studentId)) return;
+    if (section === 'survey') {
+      const { loadedAt } = state.read.surveys;
+      if (ownsGuardianChild(studentId) && !surveySubmission && (loadedAt === undefined || now().getTime() - loadedAt > 60_000)) {
+        return reads.loadSurveys(state.children);
+      }
+      return;
+    }
+    if (state.read.loading) return;
+    if (['home', 'account'].includes(route)) void checkPush();
+    if (['home', 'notifications'].includes(route)) void loadNotifications({ quiet: true });
+    if (!['home', 'child', 'childSection', 'calendar'].includes(route) || (isChild && !ownsChild(studentId))) return;
     const page = isChild ? 'child' : route;
     const scope = isChild ? `child/${studentId}${section ? `/${section}` : ''}` : page;
     const loadedAt = state.read.loadedAt[scope];
@@ -2559,6 +2703,10 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
   }
   return { state, start, signIn, redeem, signOut, loadChildren, acceptSession, notify, submitLeave, cancelLeave,
     refreshOnReturn, loadChildPage, loadNotifications, readNotifications, checkPush, setPush,
+    beginSurvey, chooseSurvey, submitSurvey,
+    isSurveySubmitting: () => !!surveySubmission,
+    discardSurvey() { state.survey = null; },
+    retrySurvey(id) { if (ownsGuardianChild(id) && !surveySubmission) return reads.loadSurveys(state.children); },
     beginLeave(id) { if (ownsGuardianChild(id) && state.leaveDraft?.studentId !== String(id)) { state.leaveDraft = newLeaveDraft(id); state.leaveError = ''; } },
     discardLeave() { resetLeave(); },
     loadLeaves(id) { if (ownsGuardianChild(id)) return reads.loadLeaves(id); },
@@ -2621,6 +2769,7 @@ const icons = {
   heart: '<path d="M20.8 5.6a5.3 5.3 0 0 0-7.5 0L12 6.9l-1.3-1.3a5.3 5.3 0 1 0-7.5 7.5l8.8 8.4 8.8-8.4a5.3 5.3 0 0 0 0-7.5Z"/>',
   alert: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4m0 4h.01"/>',
   book: '<path d="M12 5v15M3 4h4a6 6 0 0 1 5 2.5A6 6 0 0 1 17 4h4v14h-4a6 6 0 0 0-5 2.5A6 6 0 0 0 7 18H3z"/>',
+  lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
   wallet: '<rect x="2" y="6" width="20" height="14" rx="3"/><path d="M2 10h20M16 15h2"/>',
   bell: '<path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10 21h4"/>',
   home: '<path d="m3 11 9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
@@ -2755,6 +2904,106 @@ function kindergartenSectionNav(child, section, student) {
   ).join('')}</nav>`;
 }
 
+function surveyInvites(children, selectedChildId, read) {
+  if (read.loading || read.error) return '';
+  const cards = filterChildren(children, selectedChildId).map(child => {
+    const rows = read.rows.filter(row => row.student_id === String(child.student_id));
+    const first = rows.filter(row => !row.answered).sort((a, b) => a.closes_on.localeCompare(b.closes_on))[0];
+    if (!first) return '';
+    return `<section class="survey-invite">
+      <h2>${surveyTitle}</h2>
+      ${children.length > 1 ? `<p><strong>${escapeHtml(child.name)}</strong></p>` : ''}
+      <p class="muted">${escapeHtml(classLabel(first))} มี ${first.items.length} ข้อ ใช้เวลาประมาณ 2 นาที ตอบได้ถึง ${thaiDate(first.closes_on)}</p>
+      ${rows.length > 1 ? `<p class="muted">ครู ${rows.length} คน ตอบแยกทีละคน</p>` : ''}
+      <a class="button primary full" href="${childHref(child.student_id)}/survey">เริ่มตอบ</a>
+    </section>`;
+  }).join('');
+  return cards ? `<div class="survey-invites">${cards}</div>` : '';
+}
+
+const surveyPrivacy = 'ไม่ระบุชื่อผู้ตอบ ไม่มีถูกหรือผิด และไม่มีผลกระทบต่อบุตรหลาน ครูประจำชั้นไม่เห็นคำตอบเป็นรายบุคคล ผอ. และฝ่ายบุคคลเห็นค่าเฉลี่ยกับข้อความที่ท่านพิมพ์ แต่ไม่เห็นชื่อผู้ตอบ';
+const surveyCommentHint = 'หลีกเลี่ยงการเขียนชื่อลูกหรือเรื่องที่ทำให้เดาได้ว่าเป็นใคร ถ้าไม่ต้องการให้ทราบ';
+const surveyProgressText = (count, total) => `ตอบแล้ว ${count} จาก ${total} ข้อ`;
+const surveyMissingText = count => `ยังเหลืออีก ${count} ข้อ`;
+const surveyCommentCount = count => `${count.toLocaleString('en-US')}/1,000 ตัวอักษร`;
+
+function surveyPresentation(page, read) {
+  const rows = read.rows.filter(({ student_id }) => student_id === page.studentId);
+  const row = rows.find(({ target_id }) => target_id === page.targetId) || (!page.targetId && rows.length === 1 ? rows[0] : null);
+  const next = rows.find(item => !item.answered && item.target_id !== (page.targetId || row?.target_id));
+  if (page.result) return { mode: page.result, next };
+  if (row?.answered && !page.busy) {
+    page.draft = null;
+    return { mode: page.submitError ? 'sent' : 'answered', next };
+  }
+  if (page.draft && (row || page.busy || page.submitError || read.error)) return { mode: 'form', row: page.draft.row };
+  page.draft = null;
+  if (read.error) return { mode: 'error' };
+  if (read.loading) return { mode: 'loading' };
+  if (!rows.length) return { mode: 'empty' };
+  if (row) {
+    page.targetId = row.target_id;
+    page.draft = { row, scores: Object.create(null), comments: Object.create(null), dirty: false };
+    return { mode: 'form', row };
+  }
+  return { mode: 'teachers', rows };
+}
+
+function surveyMarkup(view, page, read) {
+  const { mode, row, next, rows } = view;
+  const home = '<a class="button secondary full" href="#home">กลับหน้าแรก</a>';
+  const back = `<a class="button child-section-back" href="#home">${icon('back')}กลับหน้าแรก</a>`;
+  const retry = `<p class="survey-error" role="alert">${surveyLoadError}</p>
+    <button id="retry-survey" class="button ${mode === 'form' ? 'secondary' : 'primary'} full" type="button">ลองใหม่</button>`;
+  const wrap = (heading, body) => `<section class="survey-screen">
+    <header class="child-section-header">${back}<h1 tabindex="-1">${heading}</h1></header>
+    <div class="survey-content">${body}</div></section>`;
+  if (mode === 'loading') return wrap(surveyTitle, `<p role="status">${busyIcon()}กำลังโหลดแบบสอบถาม…</p>`);
+  if (mode === 'error') return wrap(surveyTitle, retry);
+  if (mode === 'teachers') return wrap(surveyTitle, `<p class="muted">ตอบแยกทีละคน</p>
+    <div class="survey-teachers">${rows.map(item => `<button type="button" class="button survey-teacher" data-survey-target="${escapeHtml(item.target_id)}">
+      <span><strong>${escapeHtml(item.teacher_name)}</strong><span class="muted">ครูประจำชั้น ${escapeHtml(classLabel(item))}</span></span>
+      <span class="survey-tag ${item.answered ? 'is-answered' : ''}">${item.answered ? 'ตอบแล้ว' : 'ยังไม่ตอบ'}</span></button>`).join('')}</div>`);
+  if (mode !== 'form') {
+    const done = mode === 'sent' || mode === 'answered';
+    return `<section class="screen-page survey-result">
+      ${done ? `<span class="survey-done-mark">${icon('check')}</span>` : ''}
+      <h1 tabindex="-1">${surveyResults[mode]}</h1>
+      ${mode === 'sent' ? '<p class="muted">นักเรียน 1 คนตอบได้ 1 ครั้ง ผู้ปกครองอีกท่านจึงไม่ต้องตอบซ้ำ</p>' : ''}
+      <div class="actions">${next ? `<button type="button" class="button primary full" data-survey-target="${escapeHtml(next.target_id)}">ตอบให้ครูอีกคน</button>` : ''}${home}</div>
+    </section>`;
+  }
+  const { draft, busy, submitError } = page;
+  const { count, missing } = surveyProgress(draft), total = row.items.length;
+  return `<section class="survey-screen">
+    <header class="child-section-header">${back}<p>แบบสอบถามผู้ปกครอง ${escapeHtml(classLabel(row))}</p>
+    <h1 tabindex="-1">${escapeHtml(row.teacher_name)}</h1></header>
+    <div class="survey-progress"><div id="survey-progress-text" role="status" aria-atomic="true">${surveyProgressText(count, total)}</div>
+      <div class="survey-bar" aria-hidden="true"><span id="survey-progress-fill" style="width:${count / total * 100}%"></span></div></div>
+    <form id="survey-form" class="survey-content" autocomplete="off">
+      <div class="survey-privacy">${icon('lock')}<p>${surveyPrivacy}</p></div>
+      <div id="survey-load-feedback" ${read.error && !busy ? '' : 'hidden'}>${retry}</div>
+      ${row.items.map(({ no, text }) => `<fieldset id="survey-question-${no}" class="survey-question" ${busy ? 'disabled' : ''}>
+        <legend>${no}. ${escapeHtml(text)}</legend>
+        <div class="survey-options">${row.scale.map(({ score, label }, index) => `<label class="survey-option">
+          <input type="radio" id="survey-score-${no}-${index}" name="survey-${no}" value="${score}" data-survey-item="${no}" required ${draft.scores[no] === score ? 'checked' : ''}>
+          <span>${escapeHtml(label)}</span></label>`).join('')}</div></fieldset>`).join('')}
+      ${row.open_questions.map(({ key, label }, index) => {
+        const value = draft.comments[key] || '', length = Array.from(value).length;
+        return `<div class="survey-comment"><label for="survey-comment-${index}">${escapeHtml(label)} (ไม่บังคับ)</label>
+          <textarea id="survey-comment-${index}" data-survey-comment="${index}" rows="3" aria-describedby="survey-comment-hint survey-comment-count-${index}" ${busy ? 'readonly' : ''}>\n${escapeHtml(value)}</textarea>
+          <p id="survey-comment-count-${index}" class="muted" ${length > 900 ? '' : 'hidden'}>${surveyCommentCount(length)}</p></div>`;
+      }).join('')}
+      <p class="muted" id="survey-comment-hint">${surveyCommentHint}</p>
+      <p id="survey-submit-error" class="survey-error" role="alert" tabindex="-1" ${submitError ? '' : 'hidden'}>${escapeHtml(submitError)}</p>
+      <button id="submit-survey" class="button primary full" type="submit" ${busy || missing.length ? 'disabled' : ''}>${busy ? busyIcon() + 'กำลังส่ง…' : 'ส่งคำตอบ'}</button>
+      <div id="survey-incomplete" class="survey-incomplete" ${missing.length ? '' : 'hidden'}>
+        <p id="survey-missing" class="muted">${surveyMissingText(missing.length)}</p>
+        <a id="survey-next-question" href="#survey-question-${missing[0]?.no ?? ''}">ไปข้อแรกที่ยังไม่ตอบ</a>
+      </div>
+    </form></section>`;
+}
+
 export function mountParentApp(sb, win = window, doc = document, initialPrompt = null, updates = null, publicKey = VAPID_PUBLIC_KEY) {
   const main = doc.getElementById('main'), account = doc.getElementById('account-bar');
   const app = doc.getElementById('app'), nav = doc.getElementById('bottom-nav');
@@ -2765,6 +3014,8 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
   let timetableDay = null;
   const hubScroll = new Map();
   let closeDialog = null;
+  let surveyDOM = null, exitingSurvey = null;
+  let surveyUnloadGuard = false;
   let slipOverlay = null, slipList = null, cancellingSlip = '';
   const slipRowErrors = new Map();
   const notificationStatus = doc.getElementById('notification-status');
@@ -2791,6 +3042,14 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     changed: render,
   });
   const { state } = controller;
+  const onSurveyUnload = event => { event.preventDefault(); event.returnValue = true; };
+  function syncSurveyUnload() {
+    const dirty = !!state.survey?.draft?.dirty;
+    if (surveyUnloadGuard === dirty) return;
+    surveyUnloadGuard = dirty;
+    if (dirty) win.addEventListener('beforeunload', onSurveyUnload);
+    else win.removeEventListener('beforeunload', onSurveyUnload);
+  }
   function installBanner(student) {
     const kind = installKind({ userAgent: win.navigator.userAgent, platform: win.navigator.platform,
       maxTouchPoints: win.navigator.maxTouchPoints, standalone: standaloneQuery.matches || win.navigator.standalone === true,
@@ -2801,19 +3060,22 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       ${kind === 'ios' ? iosInstallSteps() : `<button id="install-app" class="button primary full" ${installBusy ? 'disabled' : ''}>${installBusy ? `${busyIcon()}กำลังติดตั้ง…` : 'ติดตั้งแอป'}</button>`}
       <p class="field-error" role="alert">${escapeHtml(installError)}</p></aside>`;
   }
-  function askLeaveConfirmation(title, message, action) {
+  function askLeaveConfirmation(title, message, action, { back = 'กลับไป', tone = 'danger' } = {}) {
     if (closeDialog) return Promise.resolve(false);
     const previousFocus = doc.activeElement;
     const dialog = doc.createElement('dialog');
-    dialog.className = 'leave-dialog';
+    dialog.className = tone === 'primary' ? 'leave-dialog survey-confirm' : 'leave-dialog';
     dialog.setAttribute('aria-labelledby', 'leave-dialog-title');
     dialog.setAttribute('aria-describedby', 'leave-dialog-message');
-    dialog.innerHTML = `<h2 id="leave-dialog-title">${escapeHtml(title)}</h2><p id="leave-dialog-message">${escapeHtml(message)}</p><div class="actions"><button type="button" class="button secondary" id="keep-leave" autofocus>กลับไป</button><button type="button" class="button danger" id="confirm-leave">${escapeHtml(action)}</button></div>`;
+    const keep = `<button type="button" class="button secondary" id="keep-leave" autofocus>${escapeHtml(back)}</button>`;
+    const confirm = `<button type="button" class="button ${tone}" id="confirm-leave">${escapeHtml(action)}</button>`;
+    dialog.innerHTML = `<h2 id="leave-dialog-title">${escapeHtml(title)}</h2><p id="leave-dialog-message">${escapeHtml(message)}</p><div class="actions">${tone === 'primary' ? confirm + keep : keep + confirm}</div>`;
     doc.body.append(dialog);
     return new Promise(resolve => {
       closeDialog = (accepted = false) => {
         closeDialog = null; dialog.close(); dialog.remove();
         if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+        else if (surveyDOM) main.querySelector('h1')?.focus({ preventScroll: true });
         resolve(accepted);
       };
       dialog.addEventListener('cancel', event => { event.preventDefault(); closeDialog(false); });
@@ -3081,6 +3343,106 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       main.querySelector('#notification-bell')?.focus({ preventScroll: true });
     });
   }
+  function renderSurvey(child, view) {
+    const id = String(child.student_id), page = controller.beginSurvey(id);
+    const read = state.read.surveys;
+    const display = surveyPresentation(page, read);
+    const formScreen = display.mode === 'form';
+    const key = formScreen ? page.draft : JSON.stringify(display);
+    const focusHeading = surveyDOM?.mode !== display.mode || surveyDOM?.id !== id ||
+      (formScreen && surveyDOM.key !== key);
+    doc.title = `${childSections.survey} · ${child.name} — CRS MIS`;
+    if (surveyDOM?.key !== key || surveyDOM.id !== id) {
+      surveyDOM = { id, key, mode: display.mode };
+      main.innerHTML = surveyMarkup(display, page, read);
+      main.querySelectorAll('[data-survey-target]').forEach(button => button.addEventListener('click', () => {
+        controller.chooseSurvey(id, button.dataset.surveyTarget);
+      }));
+      const retry = main.querySelector('#retry-survey');
+      retry?.addEventListener('click', async () => {
+        retry.disabled = true;
+        await controller.retrySurvey(id);
+        if (retry.isConnected) retry.disabled = false;
+      });
+      if (formScreen) bindSurveyForm(page, view);
+    }
+    if (formScreen) {
+      const form = main.querySelector('#survey-form');
+      const busy = String(page.busy);
+      if (form.dataset.surveyBusy !== busy) {
+        form.dataset.surveyBusy = busy;
+        form.querySelectorAll('fieldset').forEach(field => { field.disabled = page.busy; });
+        form.querySelectorAll('textarea').forEach(field => { field.readOnly = page.busy; });
+      }
+      const button = form.querySelector('#submit-survey');
+      const sending = controller.isSurveySubmitting();
+      if (button.dataset.sending !== String(sending)) {
+        button.dataset.sending = String(sending);
+        button.innerHTML = sending ? busyIcon() + 'กำลังส่ง…' : 'ส่งคำตอบ';
+      }
+      button.disabled = sending || !!surveyProgress(page.draft).missing.length;
+      form.querySelector('#survey-load-feedback').hidden = !read.error || page.busy;
+      const error = form.querySelector('#survey-submit-error');
+      if (error.textContent !== page.submitError) error.textContent = page.submitError;
+      error.hidden = !page.submitError;
+    }
+    return focusHeading;
+  }
+
+  function bindSurveyForm(page, view) {
+    const form = main.querySelector('#survey-form'), draft = page.draft;
+    const submit = form.querySelector('#submit-survey');
+    const next = form.querySelector('#survey-next-question');
+    form.addEventListener('change', event => {
+      const { surveyItem } = event.target.dataset;
+      if (!surveyItem || page.busy || !event.target.checked) return;
+      draft.scores[surveyItem] = Number(event.target.value); draft.dirty = true;
+      syncSurveyUnload();
+      const { count, missing } = surveyProgress(draft), total = draft.row.items.length;
+      const status = main.querySelector('#survey-progress-text');
+      const text = surveyProgressText(count, total);
+      if (status.textContent !== text) status.textContent = text;
+      main.querySelector('#survey-progress-fill').style.width = `${count / total * 100}%`;
+      submit.disabled = controller.isSurveySubmitting() || !!missing.length;
+      form.querySelector('#survey-incomplete').hidden = !missing.length;
+      form.querySelector('#survey-missing').textContent = surveyMissingText(missing.length);
+      next.setAttribute('href', `#survey-question-${missing[0]?.no ?? ''}`);
+    });
+    form.addEventListener('input', event => {
+      const input = event.target, index = input.dataset.surveyComment;
+      if (index === undefined || page.busy) return;
+      const { key } = draft.row.open_questions[Number(index)];
+      const characters = Array.from(input.value), length = Math.min(characters.length, surveyCommentLimit);
+      const value = characters.slice(0, length).join('');
+      if (input.value !== value) input.value = value;
+      draft.comments[key] = value; draft.dirty = true;
+      syncSurveyUnload();
+      const counter = form.querySelector(`#survey-comment-count-${index}`);
+      counter.hidden = length <= 900;
+      counter.textContent = surveyCommentCount(length);
+    });
+    next.addEventListener('click', event => {
+      event.preventDefault();
+      const missing = surveyProgress(draft).missing[0];
+      if (!missing) return;
+      const question = form.querySelector(`#survey-question-${missing.no}`);
+      question.querySelector('input').focus({ preventScroll: true });
+      question.scrollIntoView({ block: 'start' });
+    });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (controller.isSurveySubmitting() || surveyProgress(draft).missing.length) return;
+      const accepted = await askLeaveConfirmation('ส่งคำตอบเลยไหม',
+        'ส่งแล้วกลับมาแก้ไม่ได้ เพราะระบบไม่ได้เก็บว่าคำตอบไหนเป็นของใคร', 'ส่งคำตอบ',
+        { back: 'กลับไปตรวจ', tone: 'primary' });
+      if (!accepted || state.survey !== page || win.location.hash !== view) return;
+      await controller.submitSurvey(page);
+      if (state.survey === page && page.submitError) {
+        main.querySelector('#survey-submit-error')?.focus();
+      }
+    });
+  }
+
   function render(s, route) {
     const student = isStudentAccount(s.children);
     if (route === 'child') {
@@ -3098,6 +3460,9 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     const view = isChildRoute ? win.location.hash : route;
     const { id, section } = isChildRoute ? childLocation(view) : {};
     const child = route !== 'childMissing' && s.children.find(row => String(row.student_id) === id);
+    const isSurvey = route === 'childSection' && section === 'survey' && !!child;
+    const previousSurvey = surveyDOM !== null;
+    let focusSurvey = false;
     if (slipList !== s.read.slips) {
       slipList = s.read.slips; cancellingSlip = ''; slipRowErrors.clear();
     }
@@ -3132,6 +3497,31 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
         win.history.replaceState(null, '', destination); controller.notify();
       });
       return;
+    }
+    if (previousSurvey && previousView !== view && s.survey?.draft?.dirty &&
+        s.session?.user?.id === filterAccountId && !s.signoutBusy) {
+      const page = s.survey;
+      // Restore the survey with a new history entry so Back can be retried after cancelling.
+      win.history.pushState(null, '', previousView);
+      if (exitingSurvey !== page) {
+        exitingSurvey = page;
+        closeDialog?.(false);
+        void askLeaveConfirmation('ออกจากแบบสอบถาม?', page.busy
+          ? 'คำตอบกำลังส่ง หากออกตอนนี้ กรุณาตรวจสถานะก่อนตอบอีกครั้ง'
+          : 'คำตอบที่กรอกยังไม่ได้ส่ง ต้องการทิ้งคำตอบหรือไม่', 'ทิ้งคำตอบ').then(accepted => {
+          exitingSurvey = null;
+          if (!accepted || state.survey !== page) return;
+          controller.discardSurvey();
+          syncSurveyUnload();
+          win.history.back();
+        });
+      }
+      return;
+    }
+    if (previousSurvey && (previousView !== view || !s.survey)) {
+      if (!s.survey) closeDialog?.(false);
+      controller.discardSurvey();
+      surveyDOM = null;
     }
     const openDetails = view === previousView ? [...main.querySelectorAll('details')].map(detail => detail.open) : [];
     if (previousRoute === 'home') { homeScroll = win.scrollY; homeFilterScroll = filterScroll; }
@@ -3234,11 +3624,15 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       const summary = homeSummary(filterChildren(s.children, selectedChildId), s.read, student);
       const feed = splitFeed(s.read.feed.rows, s.children, selectedChildId, s.read.today);
       const unread = unreadCount(s.inbox);
+      const invites = student ? '' : surveyInvites(s.children, selectedChildId, s.read.surveys);
+      const preserveReading = !focusRoute && win.scrollY > 0 &&
+        main.querySelector('.summary-grid')?.getBoundingClientRect?.().top <= 0;
+      const oldHeight = preserveReading ? main.querySelector('.survey-invites')?.getBoundingClientRect?.().height || 0 : 0;
       main.innerHTML = `<section${student ? ' class="student-home"' : ''}><header class="home-header"><div class="home-heading"><div><p class="today-date">${escapeHtml(thaiToday())}</p><h1 tabindex="-1">${escapeHtml(guardianGreeting(s.children, student))}</h1></div>
         <a id="notification-bell" class="notification-bell" href="#notifications" aria-label="${s.inbox.loadedAt ? unreadLabel(unread) : 'แจ้งเตือน'}">${icon('bell')}${unread ? `<span aria-hidden="true">${unread > 9 ? '9+' : unread}</span>` : ''}</a></div></header>
         ${student ? '' : `<div class="child-filters" role="group" aria-label="กรองตามลูก"><button id="child-filter-all" class="filter-chip" aria-pressed="${selectedChildId === null}">ทุกคน</button>
         ${s.children.map((child, index) => `<button id="child-filter-${index}" class="filter-chip" data-child-id="${escapeHtml(child.student_id)}" aria-label="ดูข้อมูลของ ${escapeHtml(child.name)}" aria-pressed="${String(child.student_id) === selectedChildId}">${escapeHtml(firstName(child.nickname || child.name) || 'ลูกของฉัน')}</button>`).join('')}</div>`}
-        <div class="home-content"><div class="summary-grid"><div aria-busy="${summary.attendanceBusy}"><h2>มาเรียนวันนี้</h2><strong>${summary.attendanceBusy ? busyIcon() : ''}${escapeHtml(summary.attendance)}</strong>${summary.attendanceDetail ? `<p>${escapeHtml(summary.attendanceDetail)}</p>` : ''}</div>
+        <div class="home-content">${invites}<div class="summary-grid"><div aria-busy="${summary.attendanceBusy}"><h2>มาเรียนวันนี้</h2><strong>${summary.attendanceBusy ? busyIcon() : ''}${escapeHtml(summary.attendance)}</strong>${summary.attendanceDetail ? `<p>${escapeHtml(summary.attendanceDetail)}</p>` : ''}</div>
         <div aria-busy="${summary.savingsBusy}"><h2>${student ? 'เงินออม' : 'เงินออมรวม'}</h2><strong>${summary.savingsBusy ? busyIcon() : ''}${escapeHtml(summary.savings)}</strong>${student ? '' : '<p>ของลูกที่เลือก</p>'}</div></div>
         ${pushSettingsMarkup({ ...s.push, dismissed: pushDismissed }, true, student)}
         <ul class="children" aria-label="${accountCopy(student, 'linked')}">${filterChildren(s.children, selectedChildId).map(child => childMarkup(child, s.children.indexOf(child), student)).join('')}</ul>
@@ -3247,6 +3641,10 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
         ${resourceMarkup(s.read.feed) || (!feed.today.length ? `<div class="feed-empty"><span class="empty-icon">${icon('activity')}</span><h3>ยังไม่มีความเคลื่อนไหว</h3><p>${accountCopy(student, 'feedEmpty')}</p></div>` : '')}
         <h2 id="earlier-title">ก่อนหน้านี้</h2><ol id="earlier-feed" class="feed-list" aria-labelledby="earlier-title">${feedMarkup(feed.earlier, s.children, s.read.today, student)}</ol>${!s.read.feed.loading && !s.read.feed.error && !feed.earlier.length ? '<p class="earlier-empty">ยังไม่มีความเคลื่อนไหวก่อนหน้านี้</p>' : ''}</section>
         ${student ? '' : `<a class="button add-child full" href="#redeem"><span class="add-icon">${icon('plus')}</span>เพิ่มลูกอีกคน</a>`}${installBanner(student)}</div></section>`;
+      if (preserveReading) {
+        const height = main.querySelector('.survey-invites')?.getBoundingClientRect?.().height || 0;
+        if (height !== oldHeight) win.scrollTo(0, homeScroll + height - oldHeight);
+      }
       bindPush(true);
       main.querySelectorAll('.filter-chip').forEach(button => button.addEventListener('click', () => {
         selectedChildId = button.dataset.childId ?? null; controller.notify();
@@ -3271,6 +3669,8 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       const title = accountCopy(student, 'missing');
       doc.title = `${title} — CRS MIS`;
       main.innerHTML = `<section class="screen-page"><h1 tabindex="-1">${title}</h1><p class="muted">บัญชีนี้ยังไม่ได้ผูกกับนักเรียนที่ระบุ</p><a class="button secondary" href="#home">กลับหน้าวันนี้</a></section>`;
+    } else if (isSurvey) {
+      focusSurvey = renderSurvey(child, view);
     } else if (route === 'child' || route === 'childSection') {
       const data = s.read.children[id];
       if (detailChildId !== id) { detailChildId = id; detailMonth = s.read.today.slice(0, 7); expandedSavings = false; }
@@ -3461,15 +3861,16 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       bindPush(false);
     }
     main.querySelectorAll('.retry-data').forEach(button => button.addEventListener('click', () => { void controller.loadData(); }));
+    syncSurveyUnload();
     main.querySelectorAll('details').forEach((detail, index) => { detail.open = openDetails[index] || false; });
-    if (focusRoute) {
+    if (focusRoute || focusSurvey) {
       main.querySelector('h1')?.focus();
       win.scrollTo(0, returningHome ? homeScroll : returningHub ? hubScroll.get(id) || 0 : 0);
     }
     else if (activeId || activeHeading || activeHref) {
       const target = activeId ? doc.getElementById(activeId) : activeHeading ? main.querySelector('h1')
         : [...(activeInNav ? nav : doc).querySelectorAll('a')].find(link => link.getAttribute('href') === activeHref);
-      if (target && !target.disabled) {
+      if (target && !target.disabled && target !== doc.activeElement) {
         target.focus({ preventScroll: true });
         if (selection) target.setSelectionRange(...selection);
       } else if (activeId === 'previous-month' || activeId === 'next-month') {
@@ -3514,8 +3915,10 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     closeDialog?.(false);
     closeSlipOverlay({ restoreFocus: false });
     controller.stop();
+    syncSurveyUnload();
     serviceWorker?.removeEventListener?.('message', onPushClick);
     if (notificationStatus) notificationStatus.textContent = '';
+    surveyDOM = null; exitingSurvey = null;
     selectedChildId = null; filterAccountId = null; lastChildId = null; hubScroll.clear();
     main.replaceChildren(); account.replaceChildren(); nav.replaceChildren(); nav.hidden = true; success.textContent = ''; success.hidden = true;
   };
@@ -3539,7 +3942,8 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     if (notificationStatus) notificationStatus.textContent = '';
     closeDialog?.(false);
     closeSlipOverlay({ restoreFocus: false });
-    controller.stop(); win.removeEventListener('hashchange', onHash);
+    surveyDOM = null; exitingSurvey = null;
+    controller.stop(); syncSurveyUnload(); win.removeEventListener('hashchange', onHash);
     win.removeEventListener('beforeinstallprompt', onPrompt); win.removeEventListener('appinstalled', onInstalled);
     win.removeEventListener('pageshow', onPageShow); win.removeEventListener('pagehide', onPageHide);
     standaloneQuery.removeEventListener('change', onStandalone);
@@ -3587,6 +3991,7 @@ export function registerAppServiceWorker(win = window, doc = document) {
     // รอทั้งการส่งรหัสและการเปิด session เริ่มต้น เพื่อไม่ขัดจังหวะ OAuth callback
     if (state?.redeemBusy || state?.loginBusy || state?.signoutBusy || state?.push?.busy || state?.inbox?.busy || state?.leaveBusy || state?.cancelBusyId ||
         (state?.leaveDraft?.dirty && doc.getElementById('leave-form')) || doc.getElementById('payment-slip-form') ||
+        state?.survey?.busy || (state?.survey?.draft?.dirty && doc.getElementById('survey-form')) ||
         doc.getElementById('main')?.getAttribute('aria-busy') === 'true') return;
     const input = doc.getElementById('invite-code');
     if (!submitted && input && (input.value.trim() || doc.activeElement === input)) return;
