@@ -2320,10 +2320,342 @@ export function pushSettingsMarkup(device, invite = false, student = false) {
     </section>`;
 }
 
+const pickupReadError = 'โหลดสถานะแจ้งรับลูกไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองใหม่';
+const pickupUnknown = 'ยังไม่แน่ใจว่าโรงเรียนได้รับหรือไม่ ตรวจอินเทอร์เน็ตแล้วลองใหม่';
+const pickupRequestError = 'แจ้งไม่สำเร็จ ลองใหม่อีกครั้ง หรือโทรแจ้งโรงเรียน';
+const pickupCancelError = 'ยกเลิกไม่สำเร็จ ลองใหม่อีกครั้ง หรือโทรแจ้งโรงเรียน';
+const pickupHoursText = data => `แจ้งรับลูกได้ ${data.open_time}–${data.close_time} น.`;
+const pickupCanSelect = row => !row.blocked && ['ว่าง', 'หมดเวลา'].includes(row.state);
+const pickupName = child => firstName(child.nickname || child.name) || 'ลูกของคุณ';
+const pickupTime = value => bangkokClock.format(new Date(value));
+const pickupRemaining = (row, now) => Math.max(0, Math.ceil((Date.parse(row.eta) - now) / 60_000));
+
+function pickupErrorMessage(error, data, cancel) {
+  switch (error?.message) {
+    case 'absent_today': return 'วันนี้ครูเช็คว่าขาดหรือลา ถ้าลูกมาเรียน กรุณาติดต่อครูประจำชั้น';
+    case 'not_open': case 'closed': return pickupHoursText(data);
+    case 'not_school_day': return 'วันนี้ไม่ใช่วันเรียน';
+    case 'already_picked_up': return 'ครูส่งตัวลูกแล้ววันนี้';
+    case 'too_many': return 'วันนี้แจ้งและยกเลิกหลายครั้งแล้ว กรุณาโทรแจ้งโรงเรียน';
+    case 'cannot_cancel': return 'ยกเลิกไม่ได้ เพราะรายการเปลี่ยนไปแล้ว กรุณาตรวจสถานะล่าสุด';
+    default: return cancel ? pickupCancelError : pickupRequestError;
+  }
+}
+
+function pickupData(data, children, readAt) {
+  const serverTime = Date.parse(data.server_now);
+  const isTime = value => typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+  if (!Number.isFinite(serverTime) || !Array.isArray(data.children) || !Array.isArray(data.minutes) ||
+      !data.minutes.every(value => Number.isInteger(value) && value > 0) ||
+      !data.minutes.includes(data.default_minutes) || !isTime(data.open_time) || !isTime(data.close_time)) {
+    throw Error('Invalid pickup response');
+  }
+  const day = bangkokDate(new Date(serverTime));
+  const at = (date, time) => Date.parse(`${date}T${time}:00+07:00`);
+  const rows = new Map(data.children.map(row => [row.student_id, row]));
+  const names = children.map(pickupName);
+  return { ...data, serverTime, readAt, opens: at(day, data.open_time), closes: at(day, data.close_time),
+    midnight: at(shiftDate(day, 1), '00:00'), children: children.flatMap((child, index) => {
+      const row = rows.get(child.student_id);
+      const name = names.indexOf(names[index]) === names.lastIndexOf(names[index]) ? names[index] : child.name || names[index];
+      return row ? [{ ...row, child, index, name }] : [];
+    }) };
+}
+
+function pickupStatus(row, now) {
+  if (row.state === 'รับแล้ว') return `ครูส่งตัว${row.name}แล้ว · ${pickupTime(row.picked_up_at)} น.`;
+  if (row.state === 'หมดเวลา') return `เลยเวลานัดรับ${row.name}นานแล้ว ถ้ายังไม่ได้รับลูก แจ้งใหม่ได้`;
+  if (row.state === 'กำลังมา') {
+    const relation = row.by_me ? '' : ` · ${row.relation?.trim() || 'ผู้ปกครองอีกคน'}แจ้งไว้`;
+    const late = pickupRemaining(row, now) ? '' : ' · เลยเวลานัดแล้ว';
+    return `แจ้งรับ${row.name}แล้ว · นัดถึงโรงเรียน ${pickupTime(row.eta)} น.${relation}${late}`;
+  }
+  if (row.blocked) return `${row.name} วันนี้ครูเช็คว่า${row.blocked} ถ้าลูกมาเรียน กรุณาติดต่อครูประจำชั้น`;
+  return '';
+}
+
+function pickupMinuteChoices(data, scope, selected, disabled) {
+  return `<fieldset class="pickup-fields" ${disabled ? 'disabled' : ''}><legend>จะถึงโรงเรียนในอีก</legend>
+    <div class="pickup-minutes">${data.minutes.map(minutes => `<label class="pickup-option" for="pickup-${scope}-${minutes}">
+      <input type="radio" id="pickup-${scope}-${minutes}" name="pickup-${scope}" value="${minutes}" ${minutes === selected ? 'checked' : ''}>
+      <span>${minutes} <span class="pickup-unit">นาที</span></span></label>`).join('')}</div></fieldset>`;
+}
+
+function pickupBlocked(row) {
+  return `วันนี้ครูเช็คว่า${escapeHtml(row.blocked)} ถ้าลูกมาเรียน กรุณาติดต่อครูประจำชั้น`;
+}
+
+export function pickupMarkup(view) {
+  const { data, now, error, readError, busy, edit, selected, minutes, success } = view;
+  const title = '<h2 id="pickup-title" tabindex="-1">แจ้งรับลูก</h2>';
+  const card = body => `<section class="pickup-card" aria-labelledby="pickup-title" aria-busy="${!!busy}">${body}</section>`;
+  const feedback = `${error ? `<p id="pickup-feedback" class="pickup-feedback" tabindex="-1">${escapeHtml(error)}</p>` : ''}
+    ${success ? `<p class="pickup-success">${escapeHtml(success)}</p>` : ''}`;
+  if (readError) return card(`${title}${feedback}${error ? '' : `<p class="pickup-feedback">${escapeHtml(readError)}</p>`}
+    <button type="button" id="pickup-retry" class="button secondary full" ${busy ? 'disabled' : ''}>ตรวจสถานะอีกครั้ง</button>`);
+  if (!data?.children.length || now >= data.midnight) return feedback.trim();
+  const open = data.school_day && now >= data.opens && now <= data.closes;
+  if (data.school_day && !open) {
+    const hours = pickupHoursText(data);
+    return card(`<p id="pickup-title" class="pickup-hours" tabindex="-1">${escapeHtml(hours)}</p>${error === hours ? '' : feedback}`);
+  }
+  if (!data.school_day && !data.children.some(row => row.state !== 'ว่าง')) return feedback.trim();
+
+  const ready = data.children.filter(row => ['ว่าง', 'หมดเวลา'].includes(row.state));
+  const canRequest = ready.some(pickupCanSelect);
+  const waiting = data.children.filter(row => row.state === 'กำลังมา').map(row => {
+    const remaining = pickupRemaining(row, now);
+    const blocked = row.blocked ? `<p class="pickup-meta">${pickupBlocked(row)}</p>` : '';
+    const isEditing = edit?.id === row.student_id;
+    const id = row.index;
+    const disabled = busy ? 'disabled' : '';
+    const actions = isEditing ? `<form id="pickup-reschedule" data-pickup-reschedule>
+      ${pickupMinuteChoices(data, 'new-time', edit.minutes, !!busy)}
+      <div class="pickup-actions"><button id="pickup-save-time" class="button secondary full" ${disabled}>${busy?.kind === 'edit' ? `${busyIcon()}กำลังเลื่อนเวลา…` : 'ยืนยันเวลาใหม่'}</button>
+      <button id="pickup-keep-time" type="button" class="button quiet full" ${disabled}>กลับไป</button></div></form>`
+      : `<div class="pickup-actions">${row.blocked ? '' : `<button id="pickup-edit-${id}" data-pickup-edit="${id}" type="button" class="button secondary full" ${disabled}>เลื่อนเวลา</button>`}
+      <button id="pickup-cancel-${id}" data-pickup-cancel="${id}" type="button" class="button danger full" ${disabled}>${busy?.kind === 'cancel' && busy.id === row.student_id ? `${busyIcon()}กำลังยกเลิก…` : 'ยกเลิก'}</button></div>`;
+    const relation = row.relation?.trim() || 'ผู้ปกครองอีกคน';
+    return `<section class="pickup-item${remaining ? '' : ' pickup-late'}" aria-labelledby="pickup-child-${id}">
+      <h3 id="pickup-child-${id}" tabindex="-1">แจ้งรับ${escapeHtml(row.name)}แล้ว</h3>
+      <p class="pickup-count">${remaining ? `อีก ${remaining} นาที` : 'เลยเวลานัดแล้ว'}</p>
+      <p class="pickup-meta pickup-clock">นัดถึงโรงเรียน ${pickupTime(row.eta)} น. · โรงเรียนได้รับแล้ว</p>
+      ${row.by_me ? '' : `<p class="pickup-meta">${escapeHtml(relation)}แจ้งไว้</p>`}${blocked}${open ? actions : ''}</section>`;
+  }).join('');
+  const pickedUp = data.children.filter(row => row.state === 'รับแล้ว').map(row =>
+    `<li>${icon('check')}<span class="pickup-clock">${escapeHtml(pickupStatus(row, now))}</span></li>`).join('');
+  const form = open && ready.length ? `<form id="pickup-request">
+    <p class="pickup-meta">โรงเรียนจะเรียกชื่อลูกให้เตรียมตัวรอ</p>
+    <fieldset class="pickup-fields" ${busy || edit ? 'disabled' : ''}><legend>เลือกลูกที่จะไปรับ</legend>
+    <div class="pickup-options">${ready.map(row => `<label class="pickup-option" for="pickup-kid-${row.index}">
+      <input type="checkbox" id="pickup-kid-${row.index}" data-pickup-kid="${row.index}" ${selected.has(row.student_id) ? 'checked' : ''} ${row.blocked ? 'disabled' : ''}>
+      <span><strong>${escapeHtml(row.name)}</strong>${classLabel(row.child) ? `<span class="pickup-meta">${escapeHtml(classLabel(row.child))}</span>` : ''}
+      ${row.state === 'หมดเวลา' ? '<span class="pickup-meta">เลยเวลานัดนานแล้ว ถ้ายังไม่ได้รับลูก แจ้งใหม่ได้</span>' : ''}
+      ${row.blocked ? `<span class="pickup-meta">${pickupBlocked(row)}</span>` : ''}</span></label>`).join('')}</div></fieldset>
+    ${canRequest ? `${pickupMinuteChoices(data, 'time', minutes, !!(busy || edit))}
+      <button id="pickup-submit" class="button primary full" ${!selected.size || busy || edit ? 'disabled' : ''} ${selected.size ? '' : 'aria-describedby="pickup-select-hint"'}>${busy?.kind === 'request' ? `${busyIcon()}กำลังแจ้งโรงเรียน…` : 'กำลังไปรับ'}</button>
+      ${selected.size ? '' : '<p id="pickup-select-hint" class="pickup-meta">เลือกลูกก่อน</p>'}` : ''}</form>` : '';
+  const expired = !open ? data.children.filter(row => row.state === 'หมดเวลา').map(row =>
+    `<p class="pickup-meta">${escapeHtml(pickupStatus(row, now))}</p>`).join('') : '';
+  return card(`${title}${feedback}${waiting}${pickedUp ? `<ul class="pickup-picked">${pickedUp}</ul>` : ''}${expired}${form}`);
+}
+
+function createPickupController(sb, { children, allowed, changed, clock, setTimer, clearTimer, visible }) {
+  let view, pending, pollTimer, clockTimer, statuses, reconcile;
+  const calls = new Set();
+  function clearTimers() { clearTimer(pollTimer); clearTimer(clockTimer); }
+  function reset() {
+    clearTimers();
+    for (const cancel of calls) cancel();
+    pending = null; statuses = null; reconcile = null;
+    view = { data: null, now: 0, selected: new Set(), minutes: null, edit: null, busy: null,
+      readError: '', error: '', success: '', announcement: '' };
+  }
+  reset();
+  function call(name, args) {
+    const abort = new AbortController();
+    let timer, cancel;
+    const deadline = new Promise((_, reject) => {
+      cancel = () => { reject(Error('Pickup RPC timed out')); abort.abort(); };
+      timer = setTimer(cancel, 12_000); timer?.unref?.();
+    });
+    calls.add(cancel);
+    const response = (async () => {
+      const rpc = args ? sb.rpc(name, args) : sb.rpc(name);
+      return typeof rpc?.abortSignal === 'function' ? rpc.abortSignal(abort.signal) : rpc;
+    })();
+    return Promise.race([response, deadline]).finally(() => { clearTimer(timer); calls.delete(cancel); });
+  }
+  function serverNow() {
+    return view.data ? view.data.serverTime + Math.max(0, clock() - view.data.readAt) : 0;
+  }
+  function windowOpen() {
+    const time = serverNow();
+    return view.data?.school_day && time >= view.data.opens && time <= view.data.closes && !view.readError;
+  }
+  function updateStatuses() {
+    const data = view.data;
+    view.now = serverNow();
+    if (!data || view.readError || view.now >= data.midnight) return;
+    const next = new Map(data.children.map(row => [row.student_id, pickupStatus(row, view.now)]));
+    if (statuses) {
+      const messages = data.children.flatMap(row => {
+        const text = next.get(row.student_id), old = statuses.get(row.student_id);
+        if (text && old !== text) return [text];
+        if (!text && old) return [`${row.name} เลือกแจ้งรับลูกได้แล้ว`];
+        return [];
+      });
+      if (messages.length) view.announcement = messages.join(' · ');
+    }
+    statuses = next;
+  }
+  function scheduleClock() {
+    clearTimer(clockTimer);
+    if (!visible || !view.data || view.readError || view.busy) return;
+    const { data } = view, time = serverNow();
+    if (time >= data.midnight) return;
+    const deadlines = [data.midnight];
+    if (data.school_day) deadlines.push(data.opens, data.closes + 1);
+    for (const row of data.children) {
+      if (row.state !== 'กำลังมา') continue;
+      const remaining = pickupRemaining(row, time);
+      if (remaining > 0) deadlines.push(Date.parse(row.eta) - (remaining - 1) * 60_000);
+    }
+    clockTimer = setTimer(() => {
+      updateStatuses();
+      if (view.now >= data.midnight) { statuses = null; void load(); }
+      else scheduleClock();
+      changed();
+    }, Math.max(1, Math.ceil(Math.min(...deadlines.filter(at => at > time)) - time)));
+    clockTimer?.unref?.();
+  }
+  function schedule() {
+    clearTimer(pollTimer);
+    scheduleClock();
+    if (visible && !view.busy && view.data?.children.some(row => row.state === 'กำลังมา')) {
+      pollTimer = setTimer(() => { void load(); }, 60_000); pollTimer?.unref?.();
+    }
+  }
+  function applyData(data) {
+    const before = view.data;
+    view.data = data;
+    view.readError = '';
+    if (view.announcement === pickupReadError) view.announcement = '';
+    if (!data) { view.selected.clear(); view.edit = null; statuses = null; return; }
+    const eligible = data.children.filter(pickupCanSelect);
+    if (before?.midnight !== data.midnight) { view.selected.clear(); statuses = null; }
+    view.selected = new Set(eligible.filter(row => view.selected.has(row.student_id)).map(row => row.student_id));
+    if (data.children.length === 1 && eligible.length &&
+        (!before?.children.some(pickupCanSelect) || before.midnight !== data.midnight)) {
+      view.selected.add(eligible[0].student_id);
+    }
+    if (!data.minutes.includes(view.minutes)) view.minutes = data.default_minutes;
+    if (view.edit && (!windowOpen() || !data.children.some(row => row.state === 'กำลังมา' && !row.blocked &&
+        row.student_id === view.edit.id && row.request_id === view.edit.requestId))) view.edit = null;
+    updateStatuses();
+  }
+  function load({ afterMutation = false } = {}) {
+    if (!allowed() || (view.busy && !afterMutation)) return;
+    if (pending && !afterMutation) return pending;
+    const own = view;
+    const current = () => view === own && pending === run;
+    const run = (async () => {
+      try {
+        const { data, error } = await call('my_pickups');
+        if (!current()) return false;
+        if (error && error.code !== 'PGRST202') throw error;
+        applyData(error || data === null ? null : pickupData(data, children(), clock()));
+        if (!view.data) { view.error = ''; view.success = ''; view.announcement = ''; reconcile = null; }
+        else if (reconcile) { reconcile(); reconcile = null; }
+        else if (!afterMutation) view.success = '';
+        return !!view.data;
+      } catch {
+        if (current()) { view.readError = pickupReadError; view.announcement = pickupReadError; }
+        return false;
+      } finally {
+        if (current()) {
+          pending = null;
+          if (!afterMutation) { schedule(); changed(); }
+        }
+      }
+    })();
+    pending = run;
+    return run;
+  }
+  async function mutate(kind, rows, minutes) {
+    const own = view, cancel = kind === 'cancel', before = view.data;
+    const names = rows.map(row => row.name).join(' และ ');
+    const success = cancel ? `ยกเลิกการแจ้งรับ${names}แล้ว`
+      : kind === 'edit' ? `โรงเรียนได้รับเวลาใหม่ของ${names}แล้ว` : `โรงเรียนได้รับแจ้งรับ${names}แล้ว`;
+    const fallback = cancel ? pickupCancelError : pickupRequestError;
+    const args = cancel ? { p_id: rows[0].request_id } : { p_student_ids: rows.map(row => row.student_id), p_minutes: minutes };
+    view.busy = { kind, id: rows[0].student_id }; view.error = ''; view.success = '';
+    view.announcement = cancel ? `กำลังยกเลิกการแจ้งรับ${names}` : `กำลังแจ้งโรงเรียนว่าจะไปรับ${names}`;
+    pending = null; clearTimers(); changed();
+    let outcome = 'unknown', error;
+    try {
+      const response = await call(cancel ? 'cancel_pickup' : 'request_pickup', args);
+      error = response.error;
+      if (!error && (cancel || Number.isFinite(Date.parse(response.data)))) outcome = 'success';
+      else if (error && !(response.status === 0 || response.status === 408 || response.status >= 500 ||
+          /fetch|network|timed?\s*out|abort|connection/i.test(`${error.message} ${error.name}`))) outcome = 'rejected';
+    } catch { /* A missing reply leaves the write unconfirmed. */ }
+    if (view !== own) return;
+    // Read after the write, even if a previous read was still in flight.
+    const loaded = await load({ afterMutation: true });
+    if (view !== own) return;
+    function settleUnknown() {
+      const fresh = rows.map(row => view.data.children.find(item => item.student_id === row.student_id));
+      const sameDay = before.midnight === view.data.midnight;
+      const confirmed = sameDay && (cancel
+        ? fresh[0]?.state === 'ว่าง'
+        : fresh.every((row, index) => row?.request_id && row.state !== 'ว่าง' && row.by_me && row.eta &&
+          Date.parse(row.eta) !== Date.parse(rows[index].eta) && Date.parse(row.eta) === Date.parse(fresh[0].eta)));
+      view.error = confirmed ? '' : fallback;
+      view.success = confirmed ? success : '';
+      view.announcement = confirmed ? success : fallback;
+      if (confirmed) view.edit = null;
+    }
+    if (outcome === 'success') {
+      view.edit = null; view.success = success; view.announcement = success;
+    } else if (outcome === 'rejected') {
+      view.error = pickupErrorMessage(error, view.data || before, cancel); view.announcement = view.error;
+    } else if (loaded) settleUnknown();
+    else {
+      if (view.readError) reconcile = settleUnknown;
+      view.error = pickupUnknown; view.announcement = pickupUnknown;
+    }
+    view.busy = null; schedule(); changed();
+  }
+  return {
+    get view() { return view; }, reset, load,
+    setVisible(value) {
+      visible = value;
+      if (!visible) clearTimers();
+      else { updateStatuses(); schedule(); }
+    },
+    selectKid(index, checked) {
+      const row = view.data?.children.find(row => row.index === index);
+      if (!allowed() || !windowOpen() || view.busy || view.edit || !row || !pickupCanSelect(row)) return;
+      if (checked) view.selected.add(row.student_id);
+      else view.selected.delete(row.student_id);
+      view.error = ''; view.success = ''; changed();
+    },
+    selectMinutes(minutes, editing) {
+      if (!allowed() || !windowOpen() || view.busy || !view.data.minutes.includes(minutes) || editing !== !!view.edit) return;
+      if (editing) view.edit.minutes = minutes;
+      else view.minutes = minutes;
+      changed();
+    },
+    editTime(index) {
+      const row = view.data?.children.find(row => row.index === index);
+      if (!allowed() || !windowOpen() || view.busy || !row || row.state !== 'กำลังมา' || row.blocked) return;
+      view.edit = { id: row.student_id, requestId: row.request_id, minutes: view.data.default_minutes };
+      view.error = ''; view.success = ''; changed();
+    },
+    keepTime() { if (!view.busy) { view.edit = null; changed(); } },
+    request() {
+      if (!allowed() || !windowOpen() || view.busy) return;
+      const edit = view.edit;
+      const rows = view.data.children.filter(row => edit ? row.student_id === edit.id && row.request_id === edit.requestId &&
+        row.state === 'กำลังมา' && !row.blocked : view.selected.has(row.student_id) && pickupCanSelect(row));
+      if (!rows.length) return;
+      if (rows.length > 10) { view.error = 'เลือกได้ไม่เกิน 10 คนต่อครั้ง'; view.announcement = view.error; changed(); return; }
+      return mutate(edit ? 'edit' : 'request', rows, edit?.minutes ?? view.minutes);
+    },
+    cancel(id) {
+      if (!allowed() || !windowOpen() || view.busy) return;
+      const row = view.data.children.find(row => row.request_id === id && row.state === 'กำลังมา');
+      if (row) return mutate('cancel', [row]);
+    },
+  };
+}
+
 // All student data stays in this controller's memory. Epochs discard responses
 // from a previous account/sign-out, including an invite redeemed in another tab.
 export function createController(sb, { changed = () => {}, hash = () => '', redirectTo = '', defer = fn => setTimeout(fn, 0),
-  now = () => new Date(), loadMoney, loadGrades, loadReport, pushDevice, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  now = () => new Date(), loadMoney, loadGrades, loadReport, pushDevice, setTimer = setTimeout, clearTimer = clearTimeout,
+  pickupClock = () => now().getTime(), pickupVisible = true } = {}) {
   const state = {
     session: null, children: [], loaded: false, loading: false, loadError: '',
     code: '', redeemError: '', redeemBusy: false, lockedUntil: 0,
@@ -2339,6 +2671,11 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
   }
   resetNotifications();
   const notify = () => { if (!stopped) changed(state, routeFor(state, hash())); };
+  const pickups = createPickupController(sb, { children: () => state.children,
+    allowed: () => !stopped && !!state.session && !state.signoutBusy && state.loaded &&
+      state.children.length > 0 && !isStudentAccount(state.children),
+    changed: () => { if (routeFor(state, hash()) === 'home') notify(); },
+    clock: pickupClock, visible: pickupVisible, setTimer, clearTimer });
   let noticeTimer;
   function clearResumeNotice() { clearTimer(noticeTimer); state.resumeNotice = ''; }
   const reads = createReadController(sb, { changed: notify, now, loadMoney, loadGrades, loadReport, leavesChanged(messages) {
@@ -2349,7 +2686,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
   } });
   state.read = reads.state;
   const clearPrivateState = () => {
-    reads.reset(); resetLeave(); resetNotifications(); clearResumeNotice();
+    reads.reset(); resetLeave(); resetNotifications(); clearResumeNotice(); pickups.reset();
     state.survey = null; surveySubmission = null;
     state.children = []; state.loaded = false; state.loading = false; state.loadError = '';
     state.code = ''; state.redeemError = ''; state.redeemBusy = false; state.lockedUntil = 0;
@@ -2369,7 +2706,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
   async function loadChildren() {
     if (!state.session || state.signoutBusy) return;
     const ownEpoch = epoch, ownRequest = ++request;
-    reads.reset(); resetLeave(); resetNotifications();
+    reads.reset(); resetLeave(); resetNotifications(); pickups.reset();
     state.survey = null; surveySubmission = null;
     state.children = []; state.loaded = false; state.loading = true; state.loadError = ''; notify();
     try {
@@ -2378,6 +2715,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
       if (error || !Array.isArray(data)) throw error || new Error('Invalid children response');
       state.children = data; state.loaded = true;
       if (data.length) {
+        void pickups.load();
         void reads.load(data);
         void loadNotifications();
         void checkPush();
@@ -2650,6 +2988,9 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     }
   }
   async function refreshOnReturn() {
+    await Promise.all([pickups.load(), refreshPageOnReturn()]);
+  }
+  async function refreshPageOnReturn() {
     if (stopped || !state.session || state.signoutBusy || !state.loaded || state.loading ||
         state.leaveDraft || state.leaveBusy || state.cancelBusyId || state.redeemBusy) return;
     const route = routeFor(state, hash());
@@ -2702,7 +3043,7 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
     }
   }
   return { state, start, signIn, redeem, signOut, loadChildren, acceptSession, notify, submitLeave, cancelLeave,
-    refreshOnReturn, loadChildPage, loadNotifications, readNotifications, checkPush, setPush,
+    refreshOnReturn, loadChildPage, loadNotifications, readNotifications, checkPush, setPush, pickups,
     beginSurvey, chooseSurvey, submitSurvey,
     isSurveySubmitting: () => !!surveySubmission,
     discardSurvey() { state.survey = null; },
@@ -2739,7 +3080,9 @@ export function createController(sb, { changed = () => {}, hash = () => '', redi
 export function registerResumeRefresh(controller, win, doc, updates = null) {
   const refresh = event => {
     // A persisted page was stopped and cleared on pagehide; mount's auth-safe reload handles it.
-    if (event?.persisted || doc.visibilityState !== 'visible' || updates?.isReloadPending()) return;
+    if (doc.visibilityState !== 'visible') { controller.pickups?.setVisible(false); return; }
+    if (event?.persisted || updates?.isReloadPending()) return;
+    controller.pickups?.setVisible(true);
     void controller.refreshOnReturn();
   };
   const stop = () => {
@@ -3013,12 +3356,13 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
   let lastChildId = null, detailChildId = null, detailMonth = '', expandedSavings = false, homeScroll = 0, homeFilterScroll = 0;
   let timetableDay = null;
   const hubScroll = new Map();
-  let closeDialog = null;
+  let closeDialog = null, pickupDialogView = null;
   let surveyDOM = null, exitingSurvey = null;
   let surveyUnloadGuard = false;
   let slipOverlay = null, slipList = null, cancellingSlip = '';
   const slipRowErrors = new Map();
   const notificationStatus = doc.getElementById('notification-status');
+  const pickupStatusRegion = doc.getElementById('pickup-status');
   let dismissed = false, pushDismissed = false;
   try {
     dismissed = win.localStorage.getItem(INSTALL_DISMISSED_KEY) === '1';
@@ -3039,6 +3383,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
   const controller = createController(sb, {
     pushDevice, hash: () => win.location.hash,
     redirectTo: win.location.origin + win.location.pathname,
+    pickupClock: () => performance.now(), pickupVisible: doc.visibilityState !== 'hidden',
     changed: render,
   });
   const { state } = controller;
@@ -3083,6 +3428,46 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       dialog.querySelector('#confirm-leave').addEventListener('click', () => closeDialog(true));
       dialog.showModal();
     });
+  }
+  function bindPickup() {
+    const card = main.querySelector('.pickup-card');
+    if (!card) return;
+    const pickups = controller.pickups;
+    const focus = id => doc.getElementById(id)?.focus({ preventScroll: true });
+    card.querySelectorAll('[data-pickup-kid]').forEach(input => input.addEventListener('change', () => {
+      pickups.selectKid(Number(input.dataset.pickupKid), input.checked);
+    }));
+    card.querySelectorAll('input[type="radio"]').forEach(input => input.addEventListener('change', () => {
+      pickups.selectMinutes(Number(input.value), input.name === 'pickup-new-time');
+    }));
+    card.querySelectorAll('[data-pickup-edit]').forEach(button => button.addEventListener('click', () => {
+      pickups.editTime(Number(button.dataset.pickupEdit));
+      main.querySelector('#pickup-reschedule input:checked')?.focus();
+    }));
+    card.querySelector('#pickup-keep-time')?.addEventListener('click', () => {
+      const view = pickups.view;
+      const row = view.data?.children.find(row => row.student_id === view.edit?.id);
+      pickups.keepTime();
+      focus(`pickup-edit-${row?.index}`);
+    });
+    card.querySelectorAll('[data-pickup-cancel]').forEach(button => button.addEventListener('click', async () => {
+      if (closeDialog) return;
+      const view = pickups.view;
+      const row = view.data?.children.find(row => row.index === Number(button.dataset.pickupCancel));
+      if (!row) return;
+      pickupDialogView = view;
+      const accepted = await askLeaveConfirmation(`ยกเลิกการแจ้งรับ${row.name}?`,
+        'โรงเรียนจะไม่เห็นรายการนี้ในคิวรับลูก', 'ยืนยันการยกเลิก');
+      pickupDialogView = null;
+      if (pickups.view === view && previousRoute === 'home') {
+        if (accepted) await pickups.cancel(row.request_id);
+        else focus(button.id);
+      }
+    }));
+    card.querySelector('#pickup-retry')?.addEventListener('click', () => { void pickups.load(); });
+    card.querySelectorAll('form').forEach(form => form.addEventListener('submit', event => {
+      event.preventDefault(); void pickups.request();
+    }));
   }
   function openSlipOverlay(title) {
     if (slipOverlay || closeDialog) return null;
@@ -3445,6 +3830,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
 
   function render(s, route) {
     const student = isStudentAccount(s.children);
+    if (pickupDialogView && (route !== 'home' || pickupDialogView !== controller.pickups.view)) closeDialog?.(false);
     if (route === 'child') {
       const target = studentHubRedirect(s.children, win.location.hash);
       if (target) win.history.replaceState(null, '', target);
@@ -3546,6 +3932,10 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       const announcement = route === 'home' && s.inbox.loadedAt ? unreadLabel(unreadCount(s.inbox)) : '';
       if (notificationStatus.textContent !== announcement) notificationStatus.textContent = announcement;
     }
+    if (pickupStatusRegion) {
+      const announcement = route === 'home' ? controller.pickups.view.announcement : '';
+      if (pickupStatusRegion.textContent !== announcement) pickupStatusRegion.textContent = announcement;
+    }
     if (child) lastChildId = id;
     const navChild = s.children.find(row => String(row.student_id) === lastChildId) || s.children[0];
     app.dataset.screen = route;
@@ -3625,14 +4015,17 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       const feed = splitFeed(s.read.feed.rows, s.children, selectedChildId, s.read.today);
       const unread = unreadCount(s.inbox);
       const invites = student ? '' : surveyInvites(s.children, selectedChildId, s.read.surveys);
+      const pickup = student ? '' : pickupMarkup(controller.pickups.view);
       const preserveReading = !focusRoute && win.scrollY > 0 &&
         main.querySelector('.summary-grid')?.getBoundingClientRect?.().top <= 0;
-      const oldHeight = preserveReading ? main.querySelector('.survey-invites')?.getBoundingClientRect?.().height || 0 : 0;
+      const heightBeforeSummary = () => ['.pickup-slot', '.survey-invites'].reduce((sum, selector) =>
+        sum + (main.querySelector(selector)?.getBoundingClientRect?.().height || 0), 0);
+      const oldHeight = preserveReading ? heightBeforeSummary() : 0;
       main.innerHTML = `<section${student ? ' class="student-home"' : ''}><header class="home-header"><div class="home-heading"><div><p class="today-date">${escapeHtml(thaiToday())}</p><h1 tabindex="-1">${escapeHtml(guardianGreeting(s.children, student))}</h1></div>
         <a id="notification-bell" class="notification-bell" href="#notifications" aria-label="${s.inbox.loadedAt ? unreadLabel(unread) : 'แจ้งเตือน'}">${icon('bell')}${unread ? `<span aria-hidden="true">${unread > 9 ? '9+' : unread}</span>` : ''}</a></div></header>
         ${student ? '' : `<div class="child-filters" role="group" aria-label="กรองตามลูก"><button id="child-filter-all" class="filter-chip" aria-pressed="${selectedChildId === null}">ทุกคน</button>
         ${s.children.map((child, index) => `<button id="child-filter-${index}" class="filter-chip" data-child-id="${escapeHtml(child.student_id)}" aria-label="ดูข้อมูลของ ${escapeHtml(child.name)}" aria-pressed="${String(child.student_id) === selectedChildId}">${escapeHtml(firstName(child.nickname || child.name) || 'ลูกของฉัน')}</button>`).join('')}</div>`}
-        <div class="home-content">${invites}<div class="summary-grid"><div aria-busy="${summary.attendanceBusy}"><h2>มาเรียนวันนี้</h2><strong>${summary.attendanceBusy ? busyIcon() : ''}${escapeHtml(summary.attendance)}</strong>${summary.attendanceDetail ? `<p>${escapeHtml(summary.attendanceDetail)}</p>` : ''}</div>
+        <div class="home-content">${pickup ? `<div class="pickup-slot">${pickup}</div>` : ''}${invites}<div class="summary-grid"><div aria-busy="${summary.attendanceBusy}"><h2>มาเรียนวันนี้</h2><strong>${summary.attendanceBusy ? busyIcon() : ''}${escapeHtml(summary.attendance)}</strong>${summary.attendanceDetail ? `<p>${escapeHtml(summary.attendanceDetail)}</p>` : ''}</div>
         <div aria-busy="${summary.savingsBusy}"><h2>${student ? 'เงินออม' : 'เงินออมรวม'}</h2><strong>${summary.savingsBusy ? busyIcon() : ''}${escapeHtml(summary.savings)}</strong>${student ? '' : '<p>ของลูกที่เลือก</p>'}</div></div>
         ${pushSettingsMarkup({ ...s.push, dismissed: pushDismissed }, true, student)}
         <ul class="children" aria-label="${accountCopy(student, 'linked')}">${filterChildren(s.children, selectedChildId).map(child => childMarkup(child, s.children.indexOf(child), student)).join('')}</ul>
@@ -3642,9 +4035,10 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
         <h2 id="earlier-title">ก่อนหน้านี้</h2><ol id="earlier-feed" class="feed-list" aria-labelledby="earlier-title">${feedMarkup(feed.earlier, s.children, s.read.today, student)}</ol>${!s.read.feed.loading && !s.read.feed.error && !feed.earlier.length ? '<p class="earlier-empty">ยังไม่มีความเคลื่อนไหวก่อนหน้านี้</p>' : ''}</section>
         ${student ? '' : `<a class="button add-child full" href="#redeem"><span class="add-icon">${icon('plus')}</span>เพิ่มลูกอีกคน</a>`}${installBanner(student)}</div></section>`;
       if (preserveReading) {
-        const height = main.querySelector('.survey-invites')?.getBoundingClientRect?.().height || 0;
+        const height = heightBeforeSummary();
         if (height !== oldHeight) win.scrollTo(0, homeScroll + height - oldHeight);
       }
+      bindPickup();
       bindPush(true);
       main.querySelectorAll('.filter-chip').forEach(button => button.addEventListener('click', () => {
         selectedChildId = button.dataset.childId ?? null; controller.notify();
@@ -3873,6 +4267,8 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
       if (target && !target.disabled && target !== doc.activeElement) {
         target.focus({ preventScroll: true });
         if (selection) target.setSelectionRange(...selection);
+      } else if (activeId?.startsWith('pickup-')) {
+        (main.querySelector('#pickup-feedback') || main.querySelector('#pickup-title') || main.querySelector('h1'))?.focus({ preventScroll: true });
       } else if (activeId === 'previous-month' || activeId === 'next-month') {
         main.querySelector('.month-controls h3')?.focus({ preventScroll: true });
       } else if (activeId === 'retry-subject-attendance') {
@@ -3918,6 +4314,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     syncSurveyUnload();
     serviceWorker?.removeEventListener?.('message', onPushClick);
     if (notificationStatus) notificationStatus.textContent = '';
+    if (pickupStatusRegion) pickupStatusRegion.textContent = '';
     surveyDOM = null; exitingSurvey = null;
     selectedChildId = null; filterAccountId = null; lastChildId = null; hubScroll.clear();
     main.replaceChildren(); account.replaceChildren(); nav.replaceChildren(); nav.hidden = true; success.textContent = ''; success.hidden = true;
@@ -3940,6 +4337,7 @@ export function mountParentApp(sb, win = window, doc = document, initialPrompt =
     stopResumeRefresh();
     serviceWorker?.removeEventListener?.('message', onPushClick);
     if (notificationStatus) notificationStatus.textContent = '';
+    if (pickupStatusRegion) pickupStatusRegion.textContent = '';
     closeDialog?.(false);
     closeSlipOverlay({ restoreFocus: false });
     surveyDOM = null; exitingSurvey = null;
