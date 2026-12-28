@@ -2377,7 +2377,7 @@ function pickupStatus(row, now) {
 function pickupMinuteChoices(data, scope, selected, disabled) {
   return `<fieldset class="pickup-fields" ${disabled ? 'disabled' : ''}><legend>จะถึงโรงเรียนในอีก</legend>
     <div class="pickup-minutes">${data.minutes.map(minutes => `<label class="pickup-option" for="pickup-${scope}-${minutes}">
-      <input type="radio" id="pickup-${scope}-${minutes}" name="pickup-${scope}" value="${minutes}" ${minutes === selected ? 'checked' : ''}>
+      <input class="visually-hidden" type="radio" id="pickup-${scope}-${minutes}" name="pickup-${scope}" value="${minutes}" ${minutes === selected ? 'checked' : ''}>
       <span>${minutes} <span class="pickup-unit">นาที</span></span></label>`).join('')}</div></fieldset>`;
 }
 
@@ -2387,17 +2387,24 @@ function pickupBlocked(row) {
 
 export function pickupMarkup(view) {
   const { data, now, error, readError, busy, edit, selected, minutes, success } = view;
-  const title = '<h2 id="pickup-title" tabindex="-1">แจ้งรับลูก</h2>';
+  const heading = (subtitle = '', badge = '') => `<div class="pickup-heading">
+    <span class="pickup-icon">${icon('car')}</span>
+    <div class="pickup-heading-content"><div class="pickup-heading-copy">
+      <h2 id="pickup-title" tabindex="-1">รับลูกกลับบ้าน</h2>
+      ${subtitle ? `<p class="pickup-meta">${subtitle}</p>` : ''}</div>
+    ${badge ? `<span class="pickup-badge">${badge}</span>` : ''}</div></div>`;
   const card = body => `<section class="pickup-card" aria-labelledby="pickup-title" aria-busy="${!!busy}">${body}</section>`;
   const feedback = `${error ? `<p id="pickup-feedback" class="pickup-feedback" tabindex="-1">${escapeHtml(error)}</p>` : ''}
     ${success ? `<p class="pickup-success">${escapeHtml(success)}</p>` : ''}`;
-  if (readError) return card(`${title}${feedback}${error ? '' : `<p class="pickup-feedback">${escapeHtml(readError)}</p>`}
+  if (readError) return card(`${heading()}${feedback}${error ? '' : `<p class="pickup-feedback">${escapeHtml(readError)}</p>`}
     <button type="button" id="pickup-retry" class="button secondary full" ${busy ? 'disabled' : ''}>ตรวจสถานะอีกครั้ง</button>`);
   if (!data?.children.length || now >= data.midnight) return feedback.trim();
   const open = data.school_day && now >= data.opens && now <= data.closes;
   if (data.school_day && !open) {
-    const hours = pickupHoursText(data);
-    return card(`<p id="pickup-title" class="pickup-hours" tabindex="-1">${escapeHtml(hours)}</p>${error === hours ? '' : feedback}`);
+    const openingBadge = data.open_time < '12:00' ? 'ยังไม่เปิด' : 'เปิดบ่ายนี้';
+    const badge = now < data.opens ? openingBadge : 'ปิดแล้ววันนี้';
+    const hours = `แจ้งได้ <span class="pickup-hours">${escapeHtml(data.open_time)}–${escapeHtml(data.close_time)} น.</span>`;
+    return card(`${heading(hours, badge)}${error === pickupHoursText(data) ? '' : feedback}`);
   }
   if (!data.school_day && !data.children.some(row => row.state !== 'ว่าง')) return feedback.trim();
 
@@ -2423,21 +2430,25 @@ export function pickupMarkup(view) {
       ${row.by_me ? '' : `<p class="pickup-meta">${escapeHtml(relation)}แจ้งไว้</p>`}${blocked}${open ? actions : ''}</section>`;
   }).join('');
   const pickedUp = data.children.filter(row => row.state === 'รับแล้ว').map(row =>
-    `<li>${icon('check')}<span class="pickup-clock">${escapeHtml(pickupStatus(row, now))}</span></li>`).join('');
+    `<li class="pickup-result">${icon('check')}<span class="pickup-clock">${escapeHtml(pickupStatus(row, now))}</span></li>`).join('');
+  let requestLabel = 'กำลังไปรับ';
+  if (selected.size === 1) requestLabel += ready.find(row => selected.has(row.student_id))?.name || '';
+  if (selected.size > 1) requestLabel += ` ${selected.size} คน`;
   const form = open && ready.length ? `<form id="pickup-request">
-    <p class="pickup-meta">โรงเรียนจะเรียกชื่อลูกให้เตรียมตัวรอ</p>
-    <fieldset class="pickup-fields" ${busy || edit ? 'disabled' : ''}><legend>เลือกลูกที่จะไปรับ</legend>
+    <fieldset class="pickup-fields" ${busy || edit ? 'disabled' : ''}><legend class="visually-hidden">เลือกลูกที่จะไปรับ</legend>
     <div class="pickup-options">${ready.map(row => `<label class="pickup-option" for="pickup-kid-${row.index}">
-      <input type="checkbox" id="pickup-kid-${row.index}" data-pickup-kid="${row.index}" ${selected.has(row.student_id) ? 'checked' : ''} ${row.blocked ? 'disabled' : ''}>
-      <span><strong>${escapeHtml(row.name)}</strong>${classLabel(row.child) ? `<span class="pickup-meta">${escapeHtml(classLabel(row.child))}</span>` : ''}
+      <input class="visually-hidden" type="checkbox" id="pickup-kid-${row.index}" data-pickup-kid="${row.index}" ${selected.has(row.student_id) ? 'checked' : ''} ${row.blocked ? 'disabled' : ''}>
+      <span class="avatar tone-${childTone(row.index)}" aria-hidden="true">${escapeHtml(childInitials(row.child.name))}</span>
+      <span class="pickup-kid-copy"><strong>${escapeHtml(row.name)}</strong>${classLabel(row.child) ? `<span class="pickup-meta">${escapeHtml(classLabel(row.child))}</span>` : ''}
       ${row.state === 'หมดเวลา' ? '<span class="pickup-meta">เลยเวลานัดนานแล้ว ถ้ายังไม่ได้รับลูก แจ้งใหม่ได้</span>' : ''}
-      ${row.blocked ? `<span class="pickup-meta">${pickupBlocked(row)}</span>` : ''}</span></label>`).join('')}</div></fieldset>
+      ${row.blocked ? `<span class="pickup-meta">${pickupBlocked(row)}</span>` : ''}</span>
+      <span class="pickup-tick" aria-hidden="true">${icon('check')}</span></label>`).join('')}</div></fieldset>
     ${canRequest ? `${pickupMinuteChoices(data, 'time', minutes, !!(busy || edit))}
-      <button id="pickup-submit" class="button primary full" ${!selected.size || busy || edit ? 'disabled' : ''} ${selected.size ? '' : 'aria-describedby="pickup-select-hint"'}>${busy?.kind === 'request' ? `${busyIcon()}กำลังแจ้งโรงเรียน…` : 'กำลังไปรับ'}</button>
+      <button id="pickup-submit" class="button primary full" ${!selected.size || busy || edit ? 'disabled' : ''} ${selected.size ? '' : 'aria-describedby="pickup-select-hint"'}>${busy?.kind === 'request' ? `${busyIcon()}กำลังแจ้งโรงเรียน…` : escapeHtml(requestLabel)}</button>
       ${selected.size ? '' : '<p id="pickup-select-hint" class="pickup-meta">เลือกลูกก่อน</p>'}` : ''}</form>` : '';
   const expired = !open ? data.children.filter(row => row.state === 'หมดเวลา').map(row =>
-    `<p class="pickup-meta">${escapeHtml(pickupStatus(row, now))}</p>`).join('') : '';
-  return card(`${title}${feedback}${waiting}${pickedUp ? `<ul class="pickup-picked">${pickedUp}</ul>` : ''}${expired}${form}`);
+    `<p class="pickup-result pickup-meta">${escapeHtml(pickupStatus(row, now))}</p>`).join('') : '';
+  return card(`${heading(form ? 'โรงเรียนจะเรียกชื่อลูกให้เตรียมตัว' : '')}${feedback}${waiting}${pickedUp ? `<ul class="pickup-picked">${pickedUp}</ul>` : ''}${expired}${form}`);
 }
 
 function createPickupController(sb, { children, allowed, changed, clock, setTimer, clearTimer, visible }) {
@@ -3104,6 +3115,7 @@ const icons = {
   forward: '<path d="m9 6 6 6-6 6"/>',
   receipt: '<path d="M5 3h14v18l-3-2-4 2-4-2-3 2zM8 8h8M8 12h6"/>',
   bus: '<rect x="4" y="3" width="16" height="16" rx="3"/><path d="M4 11h16M8 3v8M16 3v8M7 19v2M17 19v2M8 15h.01M16 15h.01"/>',
+  car: '<path d="M5 11l1.6-4.4A2.5 2.5 0 0 1 9 5h6a2.5 2.5 0 0 1 2.4 1.6L19 11M4 11h16a1 1 0 0 1 1 1v5H3v-5a1 1 0 0 1 1-1zM5 17v2M19 17v2M7 14h.01M17 14h.01"/>',
   calendar: '<rect x="3" y="4" width="18" height="17" rx="3"/><path d="M8 2v4M16 2v4M3 10h18"/>',
   attendance: '<rect x="3" y="4" width="18" height="17" rx="3"/><path d="M8 2v4M16 2v4M3 10h18m-9 5 2 2 4-4"/>',
   check: '<path d="m5 12 4 4L19 6"/>',
